@@ -11,7 +11,7 @@ import {
   towerUpgrades,
 } from '../game/types';
 import { getTeamColor } from '../game/renderer';
-import { ExtraIcon, TowerIcon, UnitIcon } from './Icons';
+import { ExtraIcon, TowerIcon, UiIcon, UnitIcon } from './Icons';
 
 export const TowerOverlay: React.FC<{
   snapshot: GameSnapshot;
@@ -24,6 +24,7 @@ export const TowerOverlay: React.FC<{
   onAlliance: (targetId: number, breakAlliance: boolean) => void;
   onClearSupply: (towerId: number) => void;
   onInspectTower: (type: TowerType) => void;
+  onClose: () => void;
 }> = ({
   snapshot,
   tower,
@@ -35,8 +36,10 @@ export const TowerOverlay: React.FC<{
   onAlliance,
   onClearSupply,
   onInspectTower,
+  onClose,
 }) => {
   const team = getTeamColor(snapshot, tower.ownerId);
+  const specCurrent = TOWER_SPECS[tower.type];
   const isMine = tower.ownerId === snapshot.meId;
   const me = snapshot.players.find((p) => p.id === snapshot.meId);
   const owner = tower.ownerId !== null ? snapshot.players.find((p) => p.id === tower.ownerId) : null;
@@ -45,10 +48,11 @@ export const TowerOverlay: React.FC<{
   const upgrades = isMine ? towerUpgrades(tower.type) : [];
   const shields = tower.units.Shield ?? 0;
   const hasKing = (tower.units.Ruler ?? 0) > 0;
+  const hasAnyUnit = ALL_UNITS.some((u) => (tower.units[u] ?? 0) > 0);
 
-  // Keep popup clamped inside viewport
-  const left = Math.max(12, Math.min(window.innerWidth - 260, screenX + 28));
-  const top = Math.max(12, Math.min(window.innerHeight - 280, screenY - 24));
+  // Clamp inspector card safely inside viewport
+  const left = Math.max(12, Math.min(window.innerWidth - 268, screenX + 26));
+  const top = Math.max(12, Math.min(window.innerHeight - 320, screenY - 24));
 
   return (
     <div
@@ -56,121 +60,151 @@ export const TowerOverlay: React.FC<{
       style={{ left, top }}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <div className="tower-overlay-header">
+      <div className="tower-overlay-head">
         <button
-          className="link-btn"
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, textDecoration: 'none', color: '#fff', padding: 0 }}
+          type="button"
+          className="tower-title-btn"
           onClick={() => onInspectTower(tower.type)}
-          title="건물 정보 보기"
+          title="건물 상세 정보"
         >
-          <TowerIcon type={tower.type} size={22} color={team} />
+          <TowerIcon type={tower.type} size={20} color={team} />
           <span>{TOWER_LABELS[tower.type]}</span>
         </button>
-        {owner && (
-          <span style={{ fontSize: '0.76rem', color: 'rgba(255,255,255,0.65)', marginLeft: 'auto' }}>
-            {owner.alias}
-          </span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          {owner && <span className="tower-owner-label">{owner.alias}</span>}
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon-only"
+            style={{ minWidth: 22, height: 22, padding: 2 }}
+            onClick={onClose}
+            aria-label="거점 창 닫기"
+          >
+            <UiIcon name="close" size={13} />
+          </button>
+        </div>
+      </div>
+
+      <div className="tower-overlay-body">
+        <div className="tower-meta-row">
+          <span>점수 +{specCurrent.scoreWeight}/초</span>
+          <span>시야 {specCurrent.sensorRadius}</span>
+          {tower.supply && <span className="text-blue">보급 활성</span>}
+        </div>
+
+        {tower.empTicks > 0 && (
+          <div className="tower-emp-alert">
+            EMP 마비 중 ({Math.ceil(tower.empTicks / 4)}초 남음)
+          </div>
+        )}
+
+        {hasAnyUnit && (
+          <div>
+            <div className="tower-section-label">주둔 병력</div>
+            <div className="tower-stats-grid">
+              {ALL_UNITS.map((u) => {
+                const count = tower.units[u] ?? 0;
+                if (count <= 0) return null;
+                const cap = specCurrent.capacity[u] ?? 0;
+                return (
+                  <span key={u} className="stat-chip" title={UNIT_LABELS[u]}>
+                    <UnitIcon unit={u} size={13} color={team} />
+                    <span>
+                      {UNIT_LABELS[u]} {count}
+                      {cap > 0 && u !== 'Ruler' ? `/${cap}` : ''}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {isMine && hasKing && (
+          <button
+            type="button"
+            className={`btn btn-sm ${moveKingMode ? 'btn-danger' : ''}`}
+            onClick={onToggleMoveKing}
+          >
+            <UiIcon name={moveKingMode ? 'unlock' : 'lock'} size={13} />
+            {moveKingMode ? '수도 이동 해제 (드래그 대기)' : '수도 고정됨 · 이동하기'}
+          </button>
+        )}
+
+        {isMine && upgrades.length > 0 && (
+          <div>
+            <div className="tower-section-label">업그레이드</div>
+            <div className="upgrade-list">
+              {upgrades.map((u) => {
+                const spec = TOWER_SPECS[u];
+                const prereqOk = hasPrerequisites(u, snapshot.towerCounts);
+                const shieldOk = shields >= spec.upgradeCostShield;
+                const canUpgrade = prereqOk && shieldOk && tower.empTicks === 0;
+                const missingPrereqs = (Object.entries(spec.prerequisites) as [TowerType, number][])
+                  .filter(([pt, req]) => (snapshot.towerCounts[pt] ?? 0) < req);
+
+                return (
+                  <div key={u}>
+                    <button
+                      type="button"
+                      className="btn upgrade-btn"
+                      disabled={!canUpgrade}
+                      onClick={() => onUpgrade(tower.id, u)}
+                    >
+                      <span className="upgrade-btn-left">
+                        <TowerIcon type={u} size={17} color="Blue" />
+                        <span>{TOWER_LABELS[u]}</span>
+                      </span>
+                      <span className={`upgrade-cost ${shieldOk ? 'ok' : 'short'}`}>
+                        <UnitIcon unit="Shield" size={12} color="Blue" />
+                        {spec.upgradeCostShield}
+                      </span>
+                    </button>
+                    {missingPrereqs.length > 0 && (
+                      <div className="prereq-note">
+                        선행: {missingPrereqs.map(([pt, req]) => `${TOWER_LABELS[pt]} ${req}`).join(', ')}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {isMine && tower.supply && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => onClearSupply(tower.id)}
+          >
+            <UiIcon name="supply" size={13} />
+            보급선 해제
+          </button>
+        )}
+
+        {isMine && (
+          <div className="tower-hint">
+            {moveKingMode
+              ? '인접 거점으로 드래그하면 수도가 함께 이동합니다.'
+              : '선택한 상태에서 드래그하면 자동 보급선이 설정됩니다.'}
+          </div>
+        )}
+
+        {!isMine && owner && snapshot.alive && (
+          <button
+            type="button"
+            className={`btn btn-sm ${isAllied || isOutgoing ? 'btn-danger' : 'btn-primary'}`}
+            onClick={() => onAlliance(owner.id, isAllied || isOutgoing)}
+          >
+            <ExtraIcon
+              kind={isAllied || isOutgoing ? 'breakAlliance' : 'requestAlliance'}
+              size={14}
+              color={isAllied || isOutgoing ? '#ffc5bd' : '#f4f9ff'}
+            />
+            {isAllied ? '동맹 파기' : isOutgoing ? '요청 취소' : '동맹 요청'}
+          </button>
         )}
       </div>
-
-      {tower.empTicks > 0 && (
-        <div style={{ fontSize: '0.76rem', color: '#74e4ff' }}>
-          EMP 마비 중 ({Math.ceil(tower.empTicks / 4)}초)
-        </div>
-      )}
-
-      <div className="tower-stats-row">
-        {ALL_UNITS.map((u) => {
-          const count = tower.units[u] ?? 0;
-          if (count <= 0) return null;
-          const cap = TOWER_SPECS[tower.type].capacity[u] ?? 0;
-          return (
-            <span key={u} className="stat-chip" title={UNIT_LABELS[u]}>
-              <UnitIcon unit={u} size={13} color={team} />
-              <span>
-                {count}
-                {cap > 0 && u !== 'Ruler' ? `/${cap}` : ''}
-              </span>
-            </span>
-          );
-        })}
-      </div>
-
-      {isMine && hasKing && (
-        <button
-          className={`btn ${moveKingMode ? 'btn-danger' : ''}`}
-          style={{ fontSize: '0.78rem', padding: '4px 8px', justifyContent: 'center' }}
-          onClick={onToggleMoveKing}
-        >
-          {moveKingMode ? '👑 수도 이동 중 (드래그하세요)' : '👑 수도 고정됨 (눌러서 이동)'}
-        </button>
-      )}
-
-      {isMine && upgrades.length > 0 && (
-        <div className="upgrade-list">
-          {upgrades.map((u) => {
-            const spec = TOWER_SPECS[u];
-            const prereqOk = hasPrerequisites(u, snapshot.towerCounts);
-            const shieldOk = shields >= spec.upgradeCostShield;
-            const canUpgrade = prereqOk && shieldOk && tower.empTicks === 0;
-            const missingPrereqs = (Object.entries(spec.prerequisites) as [TowerType, number][])
-              .filter(([pt, req]) => (snapshot.towerCounts[pt] ?? 0) < req);
-
-            return (
-              <div key={u}>
-                <button
-                  className="btn upgrade-btn"
-                  disabled={!canUpgrade}
-                  onClick={() => onUpgrade(tower.id, u)}
-                >
-                  <span className="upgrade-btn-left">
-                    <TowerIcon type={u} size={18} color="Blue" />
-                    <span>{TOWER_LABELS[u]}</span>
-                  </span>
-                  <span className="upgrade-cost" style={{ color: shieldOk ? '#9cd3ff' : '#ff9f8e' }}>
-                    <UnitIcon unit="Shield" size={12} color="Blue" />
-                    {spec.upgradeCostShield}
-                  </span>
-                </button>
-                {missingPrereqs.length > 0 && (
-                  <div style={{ fontSize: '0.68rem', color: '#ffbd8a', paddingLeft: 6, marginTop: 1 }}>
-                    필요: {missingPrereqs.map(([pt, req]) => `${TOWER_LABELS[pt]} ${req}개`).join(', ')}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {isMine && tower.supply && (
-        <button className="btn" style={{ fontSize: '0.76rem', padding: '3px 6px', justifyContent: 'center' }} onClick={() => onClearSupply(tower.id)}>
-          보급선 해제
-        </button>
-      )}
-
-      {isMine && (
-        <div style={{ fontSize: '0.69rem', color: 'rgba(255,255,255,0.58)' }}>
-          {moveKingMode
-            ? '원하는 인접 거점으로 드래그하면 수도가 이동합니다.'
-            : '이 거점에서 드래그하면 자동 보급선이 설정됩니다.'}
-        </div>
-      )}
-
-      {!isMine && owner && snapshot.alive && (
-        <button
-          className="btn"
-          style={{ fontSize: '0.8rem', justifyContent: 'center' }}
-          onClick={() => onAlliance(owner.id, isAllied || isOutgoing)}
-        >
-          <ExtraIcon
-            kind={isAllied || isOutgoing ? 'breakAlliance' : 'requestAlliance'}
-            size={15}
-            color={isAllied ? '#ff9f8e' : '#c59eff'}
-          />
-          {isAllied ? '동맹 파기' : isOutgoing ? '요청 취소' : '동맹 요청'}
-        </button>
-      )}
     </div>
   );
 };

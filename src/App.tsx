@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DialogKind, Dialogs } from './components/Dialogs';
-import { TowerIcon } from './components/Icons';
+import { TowerIcon, UiIcon } from './components/Icons';
 import { InviteGate } from './components/InviteGate';
+import { GameNotice, NoticeKind, NotificationStack } from './components/Notifications';
 import { SocialModalState, SocialModals } from './components/SocialModals';
 import { TowerOverlay } from './components/TowerOverlay';
 import { audio } from './game/audio';
@@ -17,11 +18,13 @@ import {
   SocialStatePayload,
 } from './game/socialTypes';
 import {
+  ALL_UNITS,
   ClientCommand,
   GRID_SIZE,
   GameSnapshot,
   TICK_MS,
   TOWER_CONVERSION,
+  TOWER_SPECS,
   TowerType,
   UNIT_LABELS,
   getTowerRangedDistance,
@@ -32,11 +35,11 @@ import {
 const WORLD_CENTER = (GRID_SIZE * TOWER_CONVERSION) / 2;
 
 const HINTS = [
-  '거점에서 병력을 드래그해 영토를 확장하세요. 클릭하면 업그레이드 메뉴가 열립니다.',
-  '일반 드래그 시 수도(왕)는 이동하지 않고 안전하게 보호됩니다.',
-  '순위표에서 친구 이름이나 [동맹 태그]를 클릭하면 외교·동맹·전쟁 메뉴가 열립니다.',
-  '절벽을 채석장으로, 다시 핵 사일로로 업그레이드할 수 있습니다.',
-  '왕을 항상 벙커나 사령부 안에 보호하세요.',
+  '거점에서 병력을 드래그해 영토를 확장하세요. 거점을 클릭하면 상세 정보와 업그레이드가 열립니다.',
+  '일반 드래그 시 수도(왕)는 이동하지 않고 안전하게 거점에 고정됩니다.',
+  '순위표에서 플레이어 이름이나 [동맹 태그]를 클릭하면 외교·친구·전쟁 메뉴가 열립니다.',
+  '거점을 선택한 상태에서 드래그하면 자동 보급선이 설정됩니다.',
+  'R 키로 보급선을 확인하고, K 키로 수도 위치로 빠르게 이동할 수 있습니다.',
 ];
 
 function computeRelationBetween(
@@ -98,8 +101,12 @@ export const App: React.FC = () => {
   const lastCheckpointRef = useRef<number>(0);
   const p2pModeRef = useRef<P2PMode>('relay');
   const socialRef = useRef<SocialStatePayload | null>(null);
+  const prevSocialRef = useRef<SocialStatePayload | null>(null);
+  const prevMyTowerCountRef = useRef<number | null>(null);
+  const lastCombatNoticeAtRef = useRef<number>(0);
   const onlinePeersRef = useRef<number[]>([]);
   const accountIdRef = useRef<number | null>(null);
+  const noticeIdRef = useRef<number>(1);
 
   const rendererRef = useRef<KiometRenderer | null>(null);
   const snapshotRef = useRef<GameSnapshot | null>(null);
@@ -153,9 +160,10 @@ export const App: React.FC = () => {
   const [connected, setConnected] = useState(false);
   const [p2pMode, setP2pMode] = useState<P2PMode>('relay');
   const [peerCount, setPeerCount] = useState(0);
-  const [toast, setToast] = useState<string | null>(null);
+  const [notices, setNotices] = useState<GameNotice[]>([]);
   const [moveKingMode, setMoveKingMode] = useState(false);
   const [chatOpen, setChatOpen] = useState(true);
+  const [lbOpen, setLbOpen] = useState(true);
 
   const selectedTowerIdRef = useRef<number | null>(null);
   selectedTowerIdRef.current = selectedTowerId;
@@ -164,12 +172,70 @@ export const App: React.FC = () => {
   socialRef.current = social;
   p2pModeRef.current = p2pMode;
 
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === message ? null : prev));
-    }, 3200);
+  const dismissNotice = useCallback((id: number) => {
+    setNotices((prev) => prev.filter((n) => n.id !== id));
   }, []);
+
+  const pushNotice = useCallback((kind: NoticeKind, title: string, detail?: string) => {
+    const id = noticeIdRef.current++;
+    setNotices((prev) => [...prev.slice(-3), { id, kind, title, detail }]);
+    window.setTimeout(() => {
+      setNotices((prev) => prev.filter((n) => n.id !== id));
+    }, 5200);
+  }, []);
+
+  // Diff incoming social updates to emit meaningful non-intrusive notifications
+  const handleSocialDiff = useCallback(
+    (next: SocialStatePayload) => {
+      const prev = prevSocialRef.current;
+      prevSocialRef.current = next;
+      if (!prev) return;
+
+      const prevIncoming = new Set(prev.incomingFriendRequests.map((r) => r.id));
+      for (const req of next.incomingFriendRequests) {
+        if (!prevIncoming.has(req.id)) {
+          const from = next.accounts.find((a) => a.id === req.fromId);
+          pushNotice('friend', '친구 요청 수신', from ? `${from.alias}님이 친구 요청을 보냈습니다.` : undefined);
+        }
+      }
+
+      const prevFriends = new Set(prev.friends);
+      for (const fid of next.friends) {
+        if (!prevFriends.has(fid)) {
+          const acc = next.accounts.find((a) => a.id === fid);
+          pushNotice('friend', '친구 수락', acc ? `${acc.alias}님과 친구가 되었습니다.` : undefined);
+        }
+      }
+
+      const prevInvites = new Set(
+        prev.allianceRequests.filter((r) => r.kind === 'invite' && r.accountId === next.meId).map((r) => r.id)
+      );
+      for (const req of next.allianceRequests) {
+        if (req.kind === 'invite' && req.accountId === next.meId && !prevInvites.has(req.id)) {
+          const al = next.alliances.find((a) => a.id === req.allianceId);
+          pushNotice('alliance', '동맹 초대 수신', al ? `[${al.tag}] ${al.name}` : undefined);
+        }
+      }
+
+      const prevMyAl = prev.accounts.find((a) => a.id === next.meId)?.allianceId ?? null;
+      const nextMyAl = next.accounts.find((a) => a.id === next.meId)?.allianceId ?? null;
+      if (!prevMyAl && nextMyAl) {
+        const al = next.alliances.find((a) => a.id === nextMyAl);
+        pushNotice('alliance', '동맹 가입 완료', al ? `[${al.tag}] ${al.name}` : undefined);
+      }
+
+      const prevWars = new Map(prev.wars.map((w) => [w.id, w]));
+      for (const w of next.wars) {
+        const old = prevWars.get(w.id);
+        if (!old && w.active) {
+          pushNotice('war', '전쟁 선포', `${w.attackerName} vs ${w.defenderName}`);
+        } else if (old?.active && !w.active) {
+          pushNotice('peace', '전쟁 종료', `${w.attackerName} vs ${w.defenderName}`);
+        }
+      }
+    },
+    [pushNotice]
+  );
 
   const refreshMe = useCallback(async () => {
     try {
@@ -206,10 +272,13 @@ export const App: React.FC = () => {
       clearInterval(hostTickTimerRef.current);
       hostTickTimerRef.current = null;
     }
+    prevSocialRef.current = null;
+    prevMyTowerCountRef.current = null;
     setAccount(null);
     setSocial(null);
     setSnapshot(null);
     setSocialModal(null);
+    setNotices([]);
     setConnected(false);
     centeredOnSpawnRef.current = false;
   }, []);
@@ -237,6 +306,7 @@ export const App: React.FC = () => {
             x: e.x, y: e.y, kind: 'nuke', startTime: performance.now(), duration: 1400, maxRadius: 7,
           });
           audio.play('pain');
+          pushNotice('combat', '핵미사일 타격 발생');
         } else if (e.kind === 'shell') {
           explosionsRef.current.push({
             x: e.x, y: e.y, kind: 'shell', startTime: performance.now(), duration: 600, maxRadius: 2.5,
@@ -247,14 +317,32 @@ export const App: React.FC = () => {
             x: e.x, y: e.y, kind: 'emp', startTime: performance.now(), duration: 1100, maxRadius: 6,
           });
           audio.play('ping');
+          pushNotice('combat', 'EMP 공격 발생');
         } else if (e.kind === 'capture') {
           explosionsRef.current.push({
             x: e.x, y: e.y, kind: 'capture', startTime: performance.now(), duration: 550, maxRadius: 2.2,
           });
-          if (e.playerId === enriched.meId) audio.play('event');
+          if (e.playerId === enriched.meId) {
+            audio.play('event');
+            pushNotice('capture', '거점 점령 완료');
+          }
         } else if (e.kind === 'upgrade' && e.playerId === enriched.meId) {
           audio.play('success');
         }
+      }
+
+      // Detect tower loss (defense alert) throttled so rapid fights don't spam
+      if (enriched.alive) {
+        const myP = enriched.players.find((p) => p.id === enriched.meId);
+        const curCount = myP?.towerCount ?? 0;
+        const prevCount = prevMyTowerCountRef.current;
+        if (prevCount !== null && curCount < prevCount && Date.now() - lastCombatNoticeAtRef.current > 4500) {
+          lastCombatNoticeAtRef.current = Date.now();
+          pushNotice('combat', '거점 피격 · 함락', `보유 거점 ${prevCount} → ${curCount}`);
+        }
+        prevMyTowerCountRef.current = curCount;
+      } else {
+        prevMyTowerCountRef.current = null;
       }
 
       if (enriched.alive && !centeredOnSpawnRef.current && enriched.kingTowerId !== null) {
@@ -272,7 +360,7 @@ export const App: React.FC = () => {
 
       setSnapshot(enriched);
     },
-    [panToTower]
+    [panToTower, pushNotice]
   );
 
   const sendCheckpoint = useCallback((force = false) => {
@@ -292,7 +380,6 @@ export const App: React.FC = () => {
       const hw = hostWorldRef.current;
       const myId = accountIdRef.current;
 
-      // 1. If we are the P2P host, execute locally and broadcast P2P
       if (mesh?.isHost() && hw && myId !== null) {
         hw.handleCommand(myId, cmd);
         applySnapshot(hw.getSnapshot(myId));
@@ -303,12 +390,10 @@ export const App: React.FC = () => {
         return;
       }
 
-      // 2. If connected directly to host via WebRTC DataChannel, bypass /ws completely
       if (mesh?.sendCommandToHost(cmd)) {
         return;
       }
 
-      // 3. Seamless fallback via /ws relay when NAT blocks WebRTC
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'cmd', cmd }));
@@ -324,7 +409,6 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Connect authenticated /ws + WebRTC P2P Mesh + host simulation loop
   useEffect(() => {
     if (!account || account.status !== 'approved') return;
 
@@ -426,11 +510,11 @@ export const App: React.FC = () => {
             const peers = msg.onlinePeers ?? [account.id];
             onlinePeersRef.current = peers;
             if (msg.social) {
+              prevSocialRef.current = msg.social;
               setSocial(msg.social);
               socialRef.current = msg.social;
             }
 
-            // Elect deterministic P2P host (lowest online accountId)
             const isHost = peers[0] === account.id;
             if (isHost && msg.serializedWorld) {
               const hw = new KiometWorld();
@@ -452,9 +536,9 @@ export const App: React.FC = () => {
             }
           } else if (msg.type === 'social') {
             if (msg.social) {
+              handleSocialDiff(msg.social);
               setSocial(msg.social);
               socialRef.current = msg.social;
-              // Re-enrich current snapshot immediately so leaderboard/colors update instantaneously
               if (snapshotRef.current) {
                 const reEnriched = enrichSnapshot(snapshotRef.current, msg.social);
                 snapshotRef.current = reEnriched;
@@ -471,14 +555,12 @@ export const App: React.FC = () => {
               }
             }
           } else if (msg.type === 'world' && msg.snapshot) {
-            // Only apply server-relayed world snapshots when NOT actively running P2P
-            if (p2pModeRef.current === 'relay' || !mesh.isHost() && !mesh.hasDirectToHost()) {
+            if (p2pModeRef.current === 'relay' || (!mesh.isHost() && !mesh.hasDirectToHost())) {
               applySnapshot(msg.snapshot);
             }
           } else if (msg.type === 'rtc_signal' && msg.signal) {
             void mesh.handleSignal(msg.signal);
           } else if (msg.type === 'relay_cmd' && msg.fromId !== undefined && msg.cmd) {
-            // NAT-blocked peer command relayed by server to P2P host
             const hw = hostWorldRef.current;
             if (hw && mesh.isHost()) {
               hw.handleCommand(msg.fromId, msg.cmd);
@@ -487,7 +569,7 @@ export const App: React.FC = () => {
               sendCheckpoint(false);
             }
           } else if (msg.type === 'error' && msg.error) {
-            showToast(msg.error);
+            pushNotice('error', '요청 실패', msg.error);
           }
         } catch {
           // Ignore malformed WS frames
@@ -526,7 +608,7 @@ export const App: React.FC = () => {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [account, applySnapshot, refreshMe, sendCheckpoint, showToast]);
+  }, [account, applySnapshot, handleSocialDiff, pushNotice, refreshMe, sendCheckpoint]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -543,6 +625,7 @@ export const App: React.FC = () => {
           panToTower(snapshotRef.current.kingTowerId);
         }
       } else if (e.key === 'Escape') {
+        setMoveKingMode(false);
         setSelectedTowerId(null);
         setDialog(null);
         setSocialModal(null);
@@ -561,7 +644,7 @@ export const App: React.FC = () => {
     };
   }, [panToTower, send]);
 
-  // Animation loop
+  // Animation loop — must re-run when canvas mounts after auth/approval completes!
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -578,6 +661,10 @@ export const App: React.FC = () => {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
+      if (w <= 0 || h <= 0) {
+        rafId = requestAnimationFrame(frame);
+        return;
+      }
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
@@ -606,6 +693,9 @@ export const App: React.FC = () => {
           now,
           explosions: explosionsRef.current,
         });
+      } else {
+        ctx.fillStyle = '#1d2934';
+        ctx.fillRect(0, 0, w, h);
       }
 
       rafId = requestAnimationFrame(frame);
@@ -613,7 +703,7 @@ export const App: React.FC = () => {
 
     rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [authLoaded, account?.id, account?.status]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     audio.unlock();
@@ -641,7 +731,6 @@ export const App: React.FC = () => {
       if (tower && tower.ownerId === snap.meId) {
         ds.mode = 'unit';
         ds.path = [towerId];
-        // If explicitly moving the King, treat drag as a one-shot move rather than supply line
         ds.isSupply = selectedTowerIdRef.current === towerId && !moveKingModeRef.current;
         dragCursorWorldRef.current = [wx, wy];
         canvas.setPointerCapture(e.pointerId);
@@ -789,6 +878,24 @@ export const App: React.FC = () => {
 
   const me = snapshot?.players.find((p) => p.id === snapshot.meId);
 
+  // Compute live income rate & total units for clean strategic HUD summary
+  const myMetrics = useMemo(() => {
+    if (!snapshot || !snapshot.alive) return { income: 0, totalUnits: 0, shields: 0 };
+    let income = 0;
+    let totalUnits = 0;
+    let shields = 0;
+    for (const t of snapshot.towers) {
+      if (t.ownerId !== snapshot.meId) continue;
+      if (t.empTicks === 0) income += TOWER_SPECS[t.type].scoreWeight;
+      shields += t.units.Shield ?? 0;
+      for (const u of ALL_UNITS) {
+        if (u === 'Shield' || u === 'Ruler') continue;
+        totalUnits += t.units[u] ?? 0;
+      }
+    }
+    return { income, totalUnits, shields };
+  }, [snapshot]);
+
   const pendingFriendCount = social?.incomingFriendRequests.length ?? 0;
   const myAlliance = useMemo(
     () => social?.alliances.find((al) => al.members.some((m) => m.accountId === social.meId)) ?? null,
@@ -811,13 +918,15 @@ export const App: React.FC = () => {
   if (!authLoaded) {
     return (
       <div className="spawn-backdrop">
-        <div className="panel spawn-card">
-          <h1 className="kiomet-title">
-            <TowerIcon type="Rampart" size={44} color="Blue" />
-            Kiomet
-            <span className="dot-com">.private</span>
-          </h1>
-          <div className="hint-text">서버 접속 상태를 확인하는 중...</div>
+        <div className="spawn-card">
+          <div className="spawn-header">
+            <h1 className="kiomet-title">
+              <TowerIcon type="Rampart" size={32} color="Blue" />
+              Kiomet
+              <span className="dot-com">PRIVATE</span>
+            </h1>
+            <div className="spawn-subtitle">서버 상태를 확인하는 중...</div>
+          </div>
         </div>
       </div>
     );
@@ -839,7 +948,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+    <div className="app-root">
       <canvas
         ref={canvasRef}
         className={`kiomet-canvas ${dragStateRef.current.active && dragStateRef.current.mode === 'pan' ? 'dragging' : ''}`}
@@ -850,139 +959,245 @@ export const App: React.FC = () => {
         onContextMenu={(e) => e.preventDefault()}
       />
 
-      {toast && <div className="toast-banner">{toast}</div>}
-
-      {/* Top-Left Utility & Social Buttons */}
+      {/* Top-Left Grouped Command HUD */}
       <div className="hud-top-left">
-        <div className="hud-row hud-toolbar">
-          <button
-            className="btn btn-icon"
-            onClick={() => {
-              const next = !sfxOn;
-              setSfxOn(next);
-              audio.setSfxEnabled(next);
-            }}
-            title="효과음 켜기/끄기"
-          >
-            {sfxOn ? '🔊 효과음' : '🔇 음소거'}
-          </button>
-          <button
-            className="btn btn-icon"
-            onClick={() => {
-              const next = !musicOn;
-              setMusicOn(next);
-              audio.setMusicEnabled(next);
-            }}
-            title="배경음악 켜기/끄기"
-          >
-            {musicOn ? '🎵 배경음' : '🎵 꺼짐'}
-          </button>
-          {snapshot?.alive && snapshot.kingTowerId !== null && (
+        <div className="panel hud-command-strip">
+          <div className="hud-group">
             <button
-              className="btn btn-icon"
-              onClick={() => panToTower(snapshot.kingTowerId, 24)}
-              title="수도 위치로 이동 (K)"
+              type="button"
+              className="btn btn-ghost btn-icon-only"
+              onClick={() => {
+                const next = !sfxOn;
+                setSfxOn(next);
+                audio.setSfxEnabled(next);
+              }}
+              title={sfxOn ? '효과음 끄기' : '효과음 켜기'}
             >
-              👑 수도
+              <UiIcon name={sfxOn ? 'volume' : 'mute'} size={15} />
             </button>
-          )}
-          <button
-            className="btn btn-icon"
-            onClick={() => setSocialModal({ kind: 'friends' })}
-          >
-            친구
-            {pendingFriendCount > 0 && <span className="hud-badge">{pendingFriendCount}</span>}
-          </button>
-          <button
-            className="btn btn-icon"
-            onClick={() => setSocialModal({ kind: 'alliance' })}
-          >
-            동맹
-            {pendingAllianceCount > 0 && <span className="hud-badge">{pendingAllianceCount}</span>}
-          </button>
-          {account.role === 'admin' && (
             <button
-              className="btn btn-icon"
-              onClick={() => setSocialModal({ kind: 'admin' })}
+              type="button"
+              className="btn btn-ghost btn-icon-only"
+              onClick={() => {
+                const next = !musicOn;
+                setMusicOn(next);
+                audio.setMusicEnabled(next);
+              }}
+              title={musicOn ? '배경음악 끄기' : '배경음악 켜기'}
             >
-              관리
-              {pendingAdminCount > 0 && <span className="hud-badge">{pendingAdminCount}</span>}
+              <UiIcon name={musicOn ? 'music' : 'musicOff'} size={15} />
             </button>
-          )}
-          <button className="btn btn-icon" onClick={() => void handleLogout()}>
-            로그아웃
-          </button>
+          </div>
+
+          <div className="hud-group">
+            {snapshot?.alive && snapshot.kingTowerId !== null && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => panToTower(snapshot.kingTowerId, 24)}
+                title="수도 위치로 이동 (K)"
+              >
+                <UiIcon name="crown" size={14} className="text-gold" />
+                수도
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setSocialModal({ kind: 'friends' })}
+            >
+              <UiIcon name="friends" size={14} />
+              친구
+              {pendingFriendCount > 0 && <span className="badge badge-count">{pendingFriendCount}</span>}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setSocialModal({ kind: 'alliance' })}
+            >
+              <UiIcon name="alliance" size={14} />
+              동맹
+              {pendingAllianceCount > 0 && <span className="badge badge-count">{pendingAllianceCount}</span>}
+            </button>
+            {account.role === 'admin' && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setSocialModal({ kind: 'admin' })}
+              >
+                <UiIcon name="admin" size={14} />
+                관리
+                {pendingAdminCount > 0 && <span className="badge badge-count">{pendingAdminCount}</span>}
+              </button>
+            )}
+          </div>
+
+          <div className="hud-group">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void handleLogout()}
+              title="로그아웃"
+            >
+              <UiIcon name="logout" size={14} />
+              로그아웃
+            </button>
+          </div>
         </div>
 
-        <div className="hud-row">
-          {snapshot?.alive && me && (
-            <div className="panel hud-stat-bar">
-              <span><strong>{me.score}</strong> 점</span>
-              <span className="muted-sm">|</span>
-              <span><strong>{me.towerCount}</strong> 거점</span>
-            </div>
+        {/* Strategic Resource & Status Summary Strip */}
+        <div className="panel hud-metrics-strip">
+          {snapshot?.alive && me ? (
+            <>
+              <span className="hud-metric">
+                <span>점수</span>
+                <strong>{me.score}</strong>
+                <span className="hud-metric-rate">+{myMetrics.income}/초</span>
+              </span>
+              <span className="hud-metric-sep" />
+              <span className="hud-metric">
+                <span>거점</span>
+                <strong>{me.towerCount}</strong>
+              </span>
+              <span className="hud-metric-sep" />
+              <span className="hud-metric">
+                <span>방패</span>
+                <strong>{myMetrics.shields}</strong>
+              </span>
+              <span className="hud-metric-sep" />
+              <span className="hud-metric">
+                <span>병력</span>
+                <strong>{myMetrics.totalUnits}</strong>
+              </span>
+              <span className="hud-metric-sep" />
+            </>
+          ) : (
+            <>
+              <span className="hud-metric">
+                <strong>{account.alias}</strong>
+                <span className="muted-sm">{account.nationName}</span>
+              </span>
+              <span className="hud-metric-sep" />
+            </>
           )}
-          <span className={`net-pill ${p2pMode !== 'relay' ? 'p2p' : ''}`}>
+          <span className={`hud-net-status ${p2pMode !== 'relay' ? 'direct' : ''}`}>
+            <span className={`online-dot ${connected ? 'on' : ''}`} />
             {p2pMode === 'p2p-host'
               ? `P2P 호스트${peerCount > 0 ? ` (${peerCount})` : ''}`
               : p2pMode === 'p2p-peer'
               ? 'P2P 직결'
-              : '릴레이'}
+              : connected
+              ? '릴레이'
+              : '연결 중'}
           </span>
-          {moveKingMode && (
-            <span className="net-pill" style={{ borderColor: '#ff8c7a', color: '#ffb0a3' }}>
-              👑 수도 이동 대기 중
-            </span>
-          )}
         </div>
+
+        {moveKingMode && (
+          <div className="hud-king-banner">
+            <UiIcon name="unlock" size={13} />
+            수도 이동 모드 활성 — 인접 거점으로 드래그하세요
+          </div>
+        )}
       </div>
 
-      {/* Top-Right Interactive Leaderboard */}
+      {/* Top-Right Expanded Interactive Leaderboard */}
       {snapshot && (
         <div className="panel hud-top-right">
-          <div className="lb-title">
-            <span>순위</span>
-            <span>{snapshot.playerCount}명 생존</span>
-          </div>
-          {snapshot.players.slice(0, 12).map((p, idx) => {
-            const isMe = p.id === snapshot.meId;
-            const rel = computeRelationBetween(social, snapshot.meId, p.id);
-            const isWar = rel === 'war';
-            const isAlly = rel === 'ally' || rel === 'nap' || rel === 'truce';
-            return (
-              <div
-                key={p.id}
-                className={`lb-row ${isMe ? 'me' : isWar ? 'war' : isAlly ? 'ally' : ''}`}
+          <div className="lb-header">
+            <span className="lb-header-title">
+              <UiIcon name="flag" size={13} className="text-gold" />
+              순위
+            </span>
+            <span className="lb-header-meta">
+              <span>{snapshot.playerCount}명 생존</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                style={{ minWidth: 20, height: 20, padding: 2 }}
+                onClick={() => setLbOpen((v) => !v)}
+                aria-label={lbOpen ? '순위표 접기' : '순위표 펼치기'}
               >
-                <span className="lb-name" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  <span className={`online-dot ${p.online ? 'on' : ''}`} />
-                  <span>{idx + 1}.</span>
-                  {p.allianceId && p.allianceTag && (
-                    <button
-                      type="button"
-                      className="lb-tag"
-                      onClick={() => setSocialModal({ kind: 'alliance', allianceId: p.allianceId! })}
-                      title="동맹 정보 보기"
-                    >
-                      [{p.allianceTag}]
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="lb-player-btn"
-                    onClick={() => setSocialModal({ kind: 'player', accountId: p.id })}
-                    title="플레이어 프로필 · 외교"
-                  >
-                    {p.alias}
-                  </button>
-                  {isWar && <span title="전쟁 중">⚔️</span>}
-                </span>
-                <span>{p.score}</span>
+                <UiIcon name={lbOpen ? 'chevronUp' : 'chevronDown'} size={13} />
+              </button>
+            </span>
+          </div>
+
+          {lbOpen && (
+            <>
+              <div className="lb-col-head">
+                <span>#</span>
+                <span>플레이어 · 국가</span>
+                <span className="num">거점</span>
+                <span className="num">점수</span>
               </div>
-            );
-          })}
+              <div className="lb-list">
+                {snapshot.players.length === 0 ? (
+                  <div className="lb-empty">접속 중인 플레이어가 없습니다.</div>
+                ) : (
+                  snapshot.players.slice(0, 15).map((p, idx) => {
+                    const isMe = p.id === snapshot.meId;
+                    const rel = computeRelationBetween(social, snapshot.meId, p.id);
+                    const isWar = rel === 'war';
+                    const isAlly = rel === 'ally' || rel === 'nap' || rel === 'truce';
+                    const relTagText =
+                      rel === 'war'
+                        ? '전쟁'
+                        : rel === 'ally'
+                        ? '동맹'
+                        : rel === 'nap'
+                        ? '불가침'
+                        : rel === 'truce'
+                        ? '휴전'
+                        : null;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`lb-row ${isMe ? 'me' : isWar ? 'war' : isAlly ? 'ally' : ''}`}
+                      >
+                        <span className="lb-rank">{idx + 1}</span>
+                        <div className="lb-identity">
+                          <div className="lb-name-line">
+                            <span className={`online-dot ${p.online ? 'on' : ''}`} />
+                            {p.allianceId && p.allianceTag && (
+                              <button
+                                type="button"
+                                className="lb-tag"
+                                onClick={() => setSocialModal({ kind: 'alliance', allianceId: p.allianceId! })}
+                                title="동맹 정보 보기"
+                              >
+                                [{p.allianceTag}]
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="lb-player-btn"
+                              onClick={() => setSocialModal({ kind: 'player', accountId: p.id })}
+                              title="프로필 · 친구 · 외교"
+                            >
+                              {p.alias}
+                            </button>
+                          </div>
+                          <div className="lb-nation-line">
+                            <span>{p.nationName || `${p.alias} 공화국`}</span>
+                            {relTagText && !isMe && (
+                              <span className={`lb-rel-tag ${isWar ? 'war' : 'ally'}`}>{relTagText}</span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="lb-num">{p.towerCount}</span>
+                        <span className="lb-num lb-score">{p.score}</span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
+
+      {/* Non-intrusive Real-Time Event Notification Feed */}
+      <NotificationStack notices={notices} onDismiss={dismissNotice} />
 
       {/* Bottom-Left Collapsible Chat */}
       {snapshot && snapshot.alive && (
@@ -990,13 +1205,21 @@ export const App: React.FC = () => {
           {chatOpen ? (
             <>
               <div className="chat-header-bar">
-                <span>채팅</span>
-                <button className="chat-toggle-btn" onClick={() => setChatOpen(false)}>
+                <span className="chat-header-left">
+                  <UiIcon name="chat" size={12} />
+                  채팅
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '1px 5px', fontSize: 10.5 }}
+                  onClick={() => setChatOpen(false)}
+                >
                   접기
                 </button>
               </div>
               <div className="chat-log">
-                {snapshot.chat.slice(-8).map((m) => (
+                {snapshot.chat.slice(-10).map((m) => (
                   <div key={m.id} className={`chat-msg ${m.system ? 'system' : ''}`}>
                     {m.system ? (
                       m.text
@@ -1008,7 +1231,7 @@ export const App: React.FC = () => {
                   </div>
                 ))}
               </div>
-              <form className="chat-input-row" onSubmit={handleChatSend} style={{ padding: '0 6px 6px' }}>
+              <form className="chat-input-row" onSubmit={handleChatSend}>
                 <input
                   className="chat-input"
                   placeholder="메시지 입력..."
@@ -1016,51 +1239,65 @@ export const App: React.FC = () => {
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
                 />
-                <button className="btn btn-icon" type="submit">
+                <button className="btn btn-sm" type="submit">
                   전송
                 </button>
               </form>
             </>
           ) : (
-            <button className="btn btn-icon" style={{ alignSelf: 'flex-start' }} onClick={() => setChatOpen(true)}>
-              💬 채팅
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ alignSelf: 'flex-start' }}
+              onClick={() => setChatOpen(true)}
+            >
+              <UiIcon name="chat" size={13} />
+              채팅
             </button>
           )}
         </div>
       )}
 
-      {/* Bottom-Right Zoom & Reference Links */}
-      <div className="hud-bottom-right">
-        <button
-          className="btn btn-icon"
-          onClick={() => {
-            camRef.current.zoom = Math.min(52, camRef.current.zoom * 1.2);
-          }}
-          title="확대"
-        >
-          ＋
-        </button>
-        <button
-          className="btn btn-icon"
-          onClick={() => {
-            camRef.current.zoom = Math.max(8, camRef.current.zoom * 0.83);
-          }}
-          title="축소"
-        >
-          －
-        </button>
-        <button className="btn btn-icon" onClick={() => setDialog('towers')}>
-          건물
-        </button>
-        <button className="btn btn-icon" onClick={() => setDialog('units')}>
-          병력
-        </button>
-        <button className="btn btn-icon" onClick={() => setDialog('help')}>
-          도움말
-        </button>
+      {/* Bottom-Right Map Controls & Reference Links */}
+      <div className="panel hud-bottom-right">
+        <div className="hud-group">
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon-only"
+            onClick={() => {
+              camRef.current.zoom = Math.min(52, camRef.current.zoom * 1.2);
+            }}
+            title="확대"
+          >
+            <UiIcon name="plus" size={14} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon-only"
+            onClick={() => {
+              camRef.current.zoom = Math.max(8, camRef.current.zoom * 0.83);
+            }}
+            title="축소"
+          >
+            <UiIcon name="minus" size={14} />
+          </button>
+        </div>
+        <div className="hud-group">
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('towers')}>
+            <UiIcon name="book" size={13} />
+            건물
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('units')}>
+            병력
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('help')}>
+            <UiIcon name="help" size={13} />
+            도움말
+          </button>
+        </div>
       </div>
 
-      {/* Anchored Tower Upgrade / Alliance Overlay */}
+      {/* Anchored Tower Inspector Overlay */}
       {snapshot && selectedTower && snapshot.alive && (
         <TowerOverlay
           snapshot={snapshot}
@@ -1076,61 +1313,72 @@ export const App: React.FC = () => {
             setInspectTowerType(type);
             setDialog('towers');
           }}
+          onClose={() => {
+            setMoveKingMode(false);
+            setSelectedTowerId(null);
+          }}
         />
       )}
 
-      {/* Title / Spawn Overlay */}
+      {/* Spawn / Match Entry Overlay */}
       {(!snapshot || !snapshot.alive) && (
         <div className="spawn-backdrop">
-          <form className="panel spawn-card" onSubmit={handlePlay}>
-            <h1 className="kiomet-title">
-              <TowerIcon type="Rampart" size={50} color="Blue" />
-              Kiomet
-              <span className="dot-com">.private</span>
-            </h1>
-
-            {snapshot?.deathReason && (
-              <p className="death-banner">
-                {snapshot.deathReason.killerAlias ?? '중립'}의{' '}
-                {UNIT_LABELS[snapshot.deathReason.unit]}에 의해 수도가 함락되었습니다!
-              </p>
-            )}
-
-            <div className="muted-sm" style={{ textAlign: 'center' }}>
-              {account.alias} · {account.nationName}
+          <form className="spawn-card" onSubmit={handlePlay}>
+            <div className="spawn-header">
+              <h1 className="kiomet-title">
+                <TowerIcon type="Rampart" size={34} color="Blue" />
+                Kiomet
+                <span className="dot-com">PRIVATE</span>
+              </h1>
+              <div className="spawn-subtitle">
+                {account.alias} · {account.nationName}
+              </div>
             </div>
 
-            <input
-              className="alias-input"
-              placeholder="표시 닉네임"
-              maxLength={18}
-              value={alias}
-              onChange={(e) => setAlias(e.target.value)}
-              autoFocus
-            />
+            <div className="spawn-body">
+              {snapshot?.deathReason && (
+                <div className="error-banner">
+                  {snapshot.deathReason.killerAlias ?? '중립'}의{' '}
+                  {UNIT_LABELS[snapshot.deathReason.unit]}에 의해 수도가 함락되었습니다.
+                </div>
+              )}
 
-            <button className="btn btn-primary" type="submit" disabled={!connected}>
-              {connected ? (snapshot?.deathReason ? '다시 시작' : '공동 월드 입장') : '연결 중...'}
-            </button>
+              <div className="field-group">
+                <label className="field-label" htmlFor="spawn-alias">표시 닉네임</label>
+                <input
+                  id="spawn-alias"
+                  className="field-input"
+                  placeholder="게임에 표시될 닉네임"
+                  maxLength={18}
+                  value={alias}
+                  onChange={(e) => setAlias(e.target.value)}
+                  autoFocus
+                />
+              </div>
 
-            <div className="hint-text">{HINTS[hintIdx]}</div>
+              <button className="btn btn-primary btn-lg" type="submit" disabled={!connected}>
+                {connected ? (snapshot?.deathReason ? '다시 시작' : '공동 월드 입장') : '서버 연결 중...'}
+              </button>
 
-            <div className="links-row">
-              <button type="button" className="link-btn" onClick={() => setSocialModal({ kind: 'alliance' })}>
-                동맹·외교
-              </button>
-              <button type="button" className="link-btn" onClick={() => setSocialModal({ kind: 'friends' })}>
-                친구
-              </button>
-              <button type="button" className="link-btn" onClick={() => setDialog('towers')}>
-                건물
-              </button>
-              <button type="button" className="link-btn" onClick={() => setDialog('units')}>
-                병력
-              </button>
-              <button type="button" className="link-btn" onClick={() => setDialog('help')}>
-                도움말
-              </button>
+              <div className="hint-text">{HINTS[hintIdx]}</div>
+
+              <div className="links-row">
+                <button type="button" className="link-btn" onClick={() => setSocialModal({ kind: 'alliance' })}>
+                  동맹 · 외교
+                </button>
+                <button type="button" className="link-btn" onClick={() => setSocialModal({ kind: 'friends' })}>
+                  친구
+                </button>
+                <button type="button" className="link-btn" onClick={() => setDialog('towers')}>
+                  건물 도감
+                </button>
+                <button type="button" className="link-btn" onClick={() => setDialog('units')}>
+                  병력 도감
+                </button>
+                <button type="button" className="link-btn" onClick={() => setDialog('help')}>
+                  도움말
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -1144,6 +1392,7 @@ export const App: React.FC = () => {
           onClose={() => setSocialModal(null)}
           onAction={sendSocialAction}
           onOpenModal={setSocialModal}
+          onNotify={(kind, title, detail) => pushNotice(kind, title, detail)}
         />
       )}
 
