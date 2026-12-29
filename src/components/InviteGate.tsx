@@ -67,7 +67,7 @@ export const InviteGate: React.FC<{
             <h1 className="kiomet-title">
               <TowerIcon type="Rampart" size={32} color="Blue" />
               Kiomet
-              <span className="dot-com">PRIVATE</span>
+              <span className="dot-com">비공개</span>
             </h1>
             <span className="badge badge-gold">승인 대기</span>
           </div>
@@ -100,7 +100,7 @@ export const InviteGate: React.FC<{
             <h1 className="kiomet-title">
               <TowerIcon type="Rampart" size={32} color="Red" />
               Kiomet
-              <span className="dot-com">PRIVATE</span>
+              <span className="dot-com">비공개</span>
             </h1>
           </div>
           <div className="spawn-body">
@@ -123,7 +123,7 @@ export const InviteGate: React.FC<{
           <h1 className="kiomet-title">
             <TowerIcon type="Rampart" size={32} color="Blue" />
             Kiomet
-            <span className="dot-com">PRIVATE</span>
+            <span className="dot-com">비공개</span>
           </h1>
           <div className="spawn-subtitle">
             {!hasAnyAdmin

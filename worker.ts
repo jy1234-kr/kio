@@ -70,7 +70,7 @@ export class KiometDurableObject {
       if (r.key === 'world') this.world.hydrate(JSON.parse(r.value) as SerializedWorld);
     }
     if (this.social.invites.size === 0) {
-      await this.social.createInvite(0, '초기 반 친구 초대 링크', 50, null);
+      await this.social.createInvite(0, '초기 친구 초대 코드', 50, null);
       this.persist(true);
     }
   }
@@ -128,7 +128,7 @@ export class KiometDurableObject {
     }
 
     if (!this.social.checkQuota('request')) {
-      return json({ error: '일일 무료 한도에 도달했습니다. UTC 00:00에 초기화됩니다.' }, 429);
+      return json({ error: '일일 무료 운영 한도에 도달했습니다. UTC 00:00에 자동 초기화됩니다.' }, 429);
     }
 
     if (url.pathname === '/api/auth/me') {
@@ -176,7 +176,7 @@ export class KiometDurableObject {
       const body = (await request.json()) as { label?: string; maxUses?: number; expiresInHours?: number | null };
       const { rawToken, record } = await this.social.createInvite(
         currentAcc.id,
-        String(body.label ?? '반 친구 초대'),
+        String(body.label ?? '친구 초대'),
         Number(body.maxUses) || 30,
         body.expiresInHours === null ? null : Number(body.expiresInHours) || 168
       );
@@ -190,7 +190,7 @@ export class KiometDurableObject {
       const targetId = Number(url.pathname.split('/')[4]);
       const body = (await request.json()) as { status?: AccountStatus };
       if (!body.status || !['approved', 'pending', 'rejected', 'banned'].includes(body.status)) {
-        return json({ error: '잘못된 상태입니다.' }, 400);
+        return json({ error: '잘못된 계정 상태입니다.' }, 400);
       }
       const ok = this.social.setApprovalStatus(targetId, body.status);
       this.persist(true);

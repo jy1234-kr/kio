@@ -93,7 +93,7 @@ async function start() {
   // Create initial bootstrap invite if no invites exist yet
   let bootstrapRawToken: string | null = null;
   if (social.invites.size === 0) {
-    const { rawToken } = await social.createInvite(0, '초기 반 친구 초대 링크', 50, null);
+    const { rawToken } = await social.createInvite(0, '초기 친구 초대 코드', 50, null);
     bootstrapRawToken = rawToken;
     markDirty(true);
     console.log('====================================================');
@@ -107,7 +107,7 @@ async function start() {
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     if (req.path === '/health') return next();
     if (!social.checkQuota('request')) {
-      res.status(429).json({ error: '일일 무료 운영 한도에 도달했습니다. 내일 UTC 00:00에 자동 초기화됩니다.' });
+      res.status(429).json({ error: '일일 무료 운영 한도에 도달했습니다. UTC 00:00에 자동 초기화됩니다.' });
       return;
     }
     next();
@@ -194,7 +194,7 @@ async function start() {
     const { label, maxUses, expiresInHours } = req.body ?? {};
     const { rawToken, record } = await social.createInvite(
       adminId,
-      String(label ?? '반 친구 초대'),
+      String(label ?? '친구 초대'),
       Number(maxUses) || 30,
       expiresInHours === null ? null : Number(expiresInHours) || 168
     );
@@ -231,14 +231,14 @@ async function start() {
     const targetId = Number(req.params.id);
     const status = String(req.body?.status ?? '') as AccountStatus;
     if (!['approved', 'pending', 'rejected', 'banned'].includes(status)) {
-      res.status(400).json({ error: '잘못된 상태 값입니다.' });
+      res.status(400).json({ error: '잘못된 계정 상태입니다.' });
       return;
     }
     const ok = social.setApprovalStatus(targetId, status);
     if (ok) {
       if (status === 'banned' || status === 'rejected') {
         const ws = clientsByAccount.get(targetId);
-        if (ws) ws.close(4003, 'Access revoked');
+        if (ws) ws.close(4003, '접근 권한이 회수되었습니다.');
       }
       markDirty(true);
       broadcastSocial();
@@ -330,14 +330,14 @@ async function start() {
   wss.on('connection', (ws: WebSocket, _req: http.IncomingMessage, accountId: number) => {
     const acc = social.accounts.get(accountId);
     if (!acc) {
-      ws.close(4001, 'Unknown account');
+      ws.close(4001, '알 수 없는 계정입니다.');
       return;
     }
 
     // Replace previous tab for same account cleanly
     const prevWs = clientsByAccount.get(accountId);
     if (prevWs && prevWs !== ws) {
-      prevWs.close(4000, 'Logged in elsewhere');
+      prevWs.close(4000, '다른 위치에서 로그인되었습니다.');
     }
 
     clients.set(ws, accountId);

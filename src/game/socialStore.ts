@@ -208,7 +208,7 @@ export class SocialStore {
     const id = this.nextId++;
     const record: InviteRecord = {
       id,
-      label: (label.trim() || '반 친구 초대').slice(0, 40),
+      label: (label.trim() || '친구 초대').slice(0, 40),
       tokenHash,
       tokenPreview: rawToken,
       createdBy,
@@ -270,7 +270,7 @@ export class SocialStore {
     if (!isFirstAccount) {
       invite = await this.verifyInviteToken(rawToken);
       if (!invite) {
-        return { error: '유효하지 않거나 만료/폐기된 초대 코드입니다.' };
+        return { error: '유효하지 않거나 만료·폐기된 초대 코드입니다.' };
       }
     }
 
@@ -555,7 +555,7 @@ export class SocialStore {
         if (this.getAllianceOf(action.targetId)) return { ok: false, error: '상대가 이미 다른 동맹에 소속되어 있습니다.' };
         for (const r of this.allianceRequests.values()) {
           if (r.allianceId === al.id && r.accountId === action.targetId && r.kind === 'invite') {
-            return { ok: false, error: '이미 초대장을 보냈습니다.' };
+            return { ok: false, error: '이미 초대를 보냈습니다.' };
           }
         }
         const id = this.nextId++;
@@ -701,7 +701,7 @@ export class SocialStore {
           existing.expiresAt = Date.now() + action.durationHours * 3600_000;
         }
         this.diplomacy.set(key, existing);
-        return { ok: true, systemMessage: `[${al.tag}] 동맹이 [${target.tag}] 동맹에 ${diplomacyLabel(action.status)}을(를) 제안했습니다.` };
+        return { ok: true, systemMessage: `[${al.tag}] 동맹이 [${target.tag}] 동맹에 '${diplomacyLabel(action.status)}' 제안을 보냈습니다.` };
       }
 
       case 'diplomacy_respond': {
@@ -725,7 +725,7 @@ export class SocialStore {
           rel.updatedAt = Date.now();
           return {
             ok: true,
-            systemMessage: `[${al.tag}]와 [${target?.tag ?? '?'}] 사이에 ${diplomacyLabel(rel.status)}이(가) 체결되었습니다!`,
+            systemMessage: `[${al.tag}] · [${target?.tag ?? '?'}] 동맹 간 '${diplomacyLabel(rel.status)}' 체결이 완료되었습니다.`,
           };
         }
         rel.proposedBy = null;
@@ -772,7 +772,7 @@ export class SocialStore {
         });
         if (autoApprove) {
           this.setDiplomacyWar(al.id, target.id);
-          return { ok: true, systemMessage: `⚔️ [${al.tag}] ${al.name} 동맹이 [${target.tag}] ${target.name} 동맹에 전쟁을 선포했습니다!` };
+          return { ok: true, systemMessage: `[${al.tag}] ${al.name} 동맹이 [${target.tag}] ${target.name} 동맹에 전쟁을 선포했습니다.` };
         }
         return { ok: true, systemMessage: `[${al.tag}] 관리자가 전쟁 선포를 요청했습니다 (동맹장 승인 대기).` };
       }
@@ -785,7 +785,7 @@ export class SocialStore {
         war.approved = true;
         war.startedAt = Date.now();
         this.setDiplomacyWar(war.attackerAllianceId, war.defenderAllianceId);
-        return { ok: true, systemMessage: `⚔️ ${war.attackerName} vs ${war.defenderName} 전쟁이 개시되었습니다!` };
+        return { ok: true, systemMessage: `${war.attackerName} · ${war.defenderName} 전쟁이 개시되었습니다.` };
       }
 
       case 'war_end': {
@@ -798,7 +798,7 @@ export class SocialStore {
         const role = this.getMemberRole(al, actorId);
         if (role !== 'leader' && role !== 'officer') return { ok: false, error: '권한이 없습니다.' };
         this.concludeWar(war, 'ended');
-        return { ok: true, systemMessage: `${war.attackerName} vs ${war.defenderName} 전쟁이 종료되었습니다.` };
+        return { ok: true, systemMessage: `${war.attackerName} · ${war.defenderName} 전쟁이 종료되었습니다.` };
       }
     }
   }

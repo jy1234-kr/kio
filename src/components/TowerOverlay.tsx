@@ -126,7 +126,7 @@ export const TowerOverlay: React.FC<{
             onClick={onToggleMoveKing}
           >
             <UiIcon name={moveKingMode ? 'unlock' : 'lock'} size={13} />
-            {moveKingMode ? '수도 이동 해제 (드래그 대기)' : '수도 고정됨 · 이동하기'}
+            {moveKingMode ? '수도 이동 취소 (드래그 대기)' : '수도 고정됨 · 이동하기'}
           </button>
         )}
 

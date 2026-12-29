@@ -21,6 +21,7 @@ import {
   TOWER_SPECS,
   TowerSnapshot,
   TowerType,
+  UNIT_LABELS,
   UNIT_STATS,
   UnitType,
   UnitsMap,
@@ -447,7 +448,7 @@ export class KiometWorld {
 
   public createHumanPlayer(): number {
     const id = this.nextPlayerId++;
-    this.ensureAccountPlayer(id, 'Player', '공화국');
+    this.ensureAccountPlayer(id, '플레이어', '공화국');
     return id;
   }
 
@@ -478,7 +479,7 @@ export class KiometWorld {
     if (!p) return false;
     if (p.alive) return true;
 
-    const cleanAlias = (alias.trim() || (p.isBot ? 'Bot' : 'Commander')).slice(0, 18);
+    const cleanAlias = (alias.trim() || (p.isBot ? '봇' : '사령관')).slice(0, 18);
     p.alias = cleanAlias;
 
     const center = GRID_SIZE / 2;
@@ -633,8 +634,8 @@ export class KiometWorld {
     }
 
     if (wasAlive && !silent && !p.isBot) {
-      const msg = `${p.alias}'s King was killed by ${killer?.alias ?? 'neutral'}'s ${unit}!`;
-      this.pushChat('System', msg, 0, true);
+      const msg = `${p.alias}님의 수도가 ${killer?.alias ?? '중립'}의 ${UNIT_LABELS[unit]} 공격으로 함락되었습니다.`;
+      this.pushChat('시스템', msg, 0, true);
     }
   }
 
@@ -720,7 +721,7 @@ export class KiometWorld {
       b.allies.delete(fromId);
       a.outgoingAllies.delete(targetId);
       if (!a.isBot && !b.isBot) {
-        this.pushChat('System', `${a.alias} broke alliance with ${b.alias}.`, 0, true);
+        this.pushChat('시스템', `${a.alias}님이 ${b.alias}님과의 동맹을 파기했습니다.`, 0, true);
       }
       return;
     }
@@ -742,7 +743,7 @@ export class KiometWorld {
       b.allies.add(fromId);
       a.outgoingAllies.delete(targetId);
       b.outgoingAllies.delete(fromId);
-      this.pushChat('System', `${a.alias} and ${b.alias} formed an alliance!`, 0, true);
+      this.pushChat('시스템', `${a.alias}님과 ${b.alias}님이 동맹을 맺었습니다.`, 0, true);
     } else {
       a.outgoingAllies.add(targetId);
     }

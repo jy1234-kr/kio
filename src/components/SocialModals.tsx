@@ -42,7 +42,7 @@ export const SocialModals: React.FC<{
   const [alMsg, setAlMsg] = useState('');
   const [alAnn, setAlAnn] = useState(false);
   const [warReason, setWarReason] = useState('');
-  const [inviteLabel, setInviteLabel] = useState('반 친구 초대');
+  const [inviteLabel, setInviteLabel] = useState('친구 초대');
   const [inviteMaxUses, setInviteMaxUses] = useState(30);
   const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null);
   const [createdInviteCode, setCreatedInviteCode] = useState<string | null>(null);
@@ -927,7 +927,7 @@ export const SocialModals: React.FC<{
                               <span className="badge badge-war">전쟁</span>
                               <strong>{w.attackerName}</strong>
                               <span className="tabular text-war">{w.attackerScore}</span>
-                              <span className="muted-sm">vs</span>
+                              <span className="muted-sm">대</span>
                               <strong>{w.defenderName}</strong>
                               <span className="tabular text-war">{w.defenderScore}</span>
                               {!w.approved && <span className="badge badge-gold">승인 대기</span>}
@@ -972,7 +972,7 @@ export const SocialModals: React.FC<{
                       return (
                         <div key={w.id} className="list-row">
                           <span className="tabular">
-                            {w.attackerName} ({w.attackerScore}) vs {w.defenderName} ({w.defenderScore})
+                            {w.attackerName} ({w.attackerScore}) 대 {w.defenderName} ({w.defenderScore})
                           </span>
                           <span className="badge">{result}</span>
                         </div>
@@ -1013,7 +1013,7 @@ export const SocialModals: React.FC<{
                     className="field-input"
                     value={inviteLabel}
                     onChange={(e) => setInviteLabel(e.target.value)}
-                    placeholder="메모 (예: 반 친구용)"
+                    placeholder="메모 (예: 친구용)"
                   />
                   <input
                     className="field-input field-input-num"

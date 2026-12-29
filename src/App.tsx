@@ -228,9 +228,9 @@ export const App: React.FC = () => {
       for (const w of next.wars) {
         const old = prevWars.get(w.id);
         if (!old && w.active) {
-          pushNotice('war', '전쟁 선포', `${w.attackerName} vs ${w.defenderName}`);
+          pushNotice('war', '전쟁 선포', `${w.attackerName} · ${w.defenderName}`);
         } else if (old?.active && !w.active) {
-          pushNotice('peace', '전쟁 종료', `${w.attackerName} vs ${w.defenderName}`);
+          pushNotice('peace', '전쟁 종료', `${w.attackerName} · ${w.defenderName}`);
         }
       }
     },
@@ -844,7 +844,7 @@ export const App: React.FC = () => {
   const handlePlay = (e: React.FormEvent) => {
     e.preventDefault();
     audio.unlock();
-    const name = alias.trim() || account?.alias || 'Commander';
+    const name = alias.trim() || account?.alias || '사령관';
     localStorage.setItem('kiomet_alias', name);
     centeredOnSpawnRef.current = false;
     setSelectedTowerId(null);
@@ -923,7 +923,7 @@ export const App: React.FC = () => {
             <h1 className="kiomet-title">
               <TowerIcon type="Rampart" size={32} color="Blue" />
               Kiomet
-              <span className="dot-com">PRIVATE</span>
+              <span className="dot-com">비공개</span>
             </h1>
             <div className="spawn-subtitle">서버 상태를 확인하는 중...</div>
           </div>
@@ -1087,7 +1087,7 @@ export const App: React.FC = () => {
               : p2pMode === 'p2p-peer'
               ? 'P2P 직결'
               : connected
-              ? '릴레이'
+              ? '서버 중계'
               : '연결 중'}
           </span>
         </div>
@@ -1328,7 +1328,7 @@ export const App: React.FC = () => {
               <h1 className="kiomet-title">
                 <TowerIcon type="Rampart" size={34} color="Blue" />
                 Kiomet
-                <span className="dot-com">PRIVATE</span>
+                <span className="dot-com">비공개</span>
               </h1>
               <div className="spawn-subtitle">
                 {account.alias} · {account.nationName}
@@ -1339,7 +1339,7 @@ export const App: React.FC = () => {
               {snapshot?.deathReason && (
                 <div className="error-banner">
                   {snapshot.deathReason.killerAlias ?? '중립'}의{' '}
-                  {UNIT_LABELS[snapshot.deathReason.unit]}에 의해 수도가 함락되었습니다.
+                  {UNIT_LABELS[snapshot.deathReason.unit]} 공격으로 수도가 함락되었습니다.
                 </div>
               )}
 
