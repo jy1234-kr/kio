@@ -74,9 +74,12 @@ void main() {
   vec2 cellFract = vCell - towerID;
   float invGrid = 1.0 / uGridSize;
 
-  // Outside world bounds
+  // Outside world bounds — seamless ocean fade into midnight horizon
   if (vCell.x < 0.0 || vCell.y < 0.0 || vCell.x > uGridSize || vCell.y > uGridSize) {
-    gl_FragColor = vec4(midnight * 0.65, 1.0);
+    float dx = max(0.0, max(-vCell.x, vCell.x - uGridSize));
+    float dy = max(0.0, max(-vCell.y, vCell.y - uGridSize));
+    float borderFade = exp(-length(vec2(dx, dy)) * 0.25);
+    gl_FragColor = vec4(mix(midnight * 0.56, midnight * 0.78, borderFade), 1.0);
     return;
   }
 

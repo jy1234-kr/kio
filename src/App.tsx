@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DialogKind, Dialogs } from './components/Dialogs';
 import { TowerIcon, UiIcon } from './components/Icons';
 import { InviteGate } from './components/InviteGate';
+import { Minimap } from './components/Minimap';
 import { GameNotice, NoticeKind, NotificationStack } from './components/Notifications';
 import { SocialModalState, SocialModals } from './components/SocialModals';
 import { TowerOverlay } from './components/TowerOverlay';
+import { WorldSystemsModal, WorldTab } from './components/WorldSystemsModal';
 import { audio } from './game/audio';
 import { P2PMesh, P2PMode } from './game/p2p';
 import { Camera, ExplosionEffect, KiometRenderer } from './game/renderer';
@@ -19,6 +21,7 @@ import {
 } from './game/socialTypes';
 import {
   ALL_UNITS,
+  ActiveWorldRules,
   ClientCommand,
   GRID_SIZE,
   GameSnapshot,
@@ -81,6 +84,8 @@ function enrichSnapshot(raw: GameSnapshot, social: SocialStatePayload | null): G
       ...p,
       alias: acc?.alias ?? p.alias,
       nationName: acc?.nationName ?? p.nationName,
+      flagColor: acc?.flagColor ?? p.flagColor,
+      nationStatus: acc?.nationStatus ?? p.nationStatus,
       online: acc?.online ?? p.online,
       allianceId: acc?.allianceId ?? null,
       allianceTag: al?.tag ?? null,
@@ -89,7 +94,20 @@ function enrichSnapshot(raw: GameSnapshot, social: SocialStatePayload | null): G
     };
   });
 
-  return { ...raw, players };
+  const now = Date.now();
+  const rules = social.worldRules;
+  return {
+    ...raw,
+    players,
+    protectedRegions: rules
+      ? rules.protectedRegions.filter((r) => r.endsAt > now).map((r) => r.region)
+      : raw.protectedRegions,
+    warBanned: rules ? Boolean(rules.warBannedUntil && rules.warBannedUntil > now) : raw.warBanned,
+    productionMultiplier:
+      rules && rules.productionEndsAt && rules.productionEndsAt > now
+        ? rules.productionMultiplier
+        : raw.productionMultiplier,
+  };
 }
 
 export const App: React.FC = () => {
@@ -153,6 +171,7 @@ export const App: React.FC = () => {
   const [chatText, setChatText] = useState('');
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [socialModal, setSocialModal] = useState<SocialModalState>(null);
+  const [worldTab, setWorldTab] = useState<WorldTab | null>(null);
   const [inspectTowerType, setInspectTowerType] = useState<TowerType | null>(null);
   const [sfxOn, setSfxOn] = useState(true);
   const [musicOn, setMusicOn] = useState(false);
@@ -440,9 +459,10 @@ export const App: React.FC = () => {
     const syncHostAccounts = (s: SocialStatePayload, peers: number[]) => {
       const hw = hostWorldRef.current;
       if (!hw) return;
+      if (s.worldRules) hw.worldRules = s.worldRules;
       const onlineSet = new Set(peers);
       for (const a of s.accounts) {
-        hw.ensureAccountPlayer(a.id, a.alias, a.nationName);
+        hw.ensureAccountPlayer(a.id, a.alias, a.nationName, a.flagColor);
         hw.setPlayerOnline(a.id, onlineSet.has(a.id));
       }
     };
@@ -500,6 +520,7 @@ export const App: React.FC = () => {
             social?: SocialStatePayload;
             onlinePeers?: number[];
             serializedWorld?: SerializedWorld;
+            worldRules?: ActiveWorldRules;
             signal?: RtcSignalPayload;
             fromId?: number;
             cmd?: ClientCommand;
@@ -553,6 +574,15 @@ export const App: React.FC = () => {
                 hostWorldRef.current = null;
                 stopHostLoop();
               }
+            }
+          } else if (msg.type === 'force_sync' && msg.serializedWorld) {
+            const hw = hostWorldRef.current;
+            if (hw && mesh.isHost()) {
+              hw.hydrate(msg.serializedWorld);
+              if (msg.worldRules) hw.worldRules = msg.worldRules;
+              if (socialRef.current) syncHostAccounts(socialRef.current, onlinePeersRef.current);
+              applySnapshot(hw.getSnapshot(account.id));
+              mesh.broadcastSnapshot((peerId) => hw.getSnapshot(peerId));
             }
           } else if (msg.type === 'world' && msg.snapshot) {
             if (p2pModeRef.current === 'relay' || (!mesh.isHost() && !mesh.hasDirectToHost())) {
@@ -629,6 +659,7 @@ export const App: React.FC = () => {
         setSelectedTowerId(null);
         setDialog(null);
         setSocialModal(null);
+        setWorldTab(null);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -727,7 +758,7 @@ export const App: React.FC = () => {
     ds.moved = false;
 
     if (snap.alive && towerId !== null && e.button === 0) {
-      const tower = snap.towers.find((t) => t.id === towerId);
+      const tower = renderer.getTowerFromSnapshot(snap, towerId);
       if (tower && tower.ownerId === snap.meId) {
         ds.mode = 'unit';
         ds.path = [towerId];
@@ -782,7 +813,7 @@ export const App: React.FC = () => {
           ds.path.pop();
           return;
         }
-        const firstTower = snap.towers.find((t) => t.id === firstId);
+        const firstTower = renderer.getTowerFromSnapshot(snap, firstId);
         const rangedDist = firstTower ? getTowerRangedDistance(firstTower.type) : null;
         if (rangedDist !== null) {
           if (towerDistance(firstId, hoverId) <= rangedDist + 0.5) {
@@ -838,7 +869,7 @@ export const App: React.FC = () => {
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const factor = e.deltaY < 0 ? 1.15 : 0.87;
-    camRef.current.zoom = Math.max(8, Math.min(52, camRef.current.zoom * factor));
+    camRef.current.zoom = Math.max(2.6, Math.min(52, camRef.current.zoom * factor));
   };
 
   const handlePlay = (e: React.FormEvent) => {
@@ -860,7 +891,9 @@ export const App: React.FC = () => {
 
   const selectedTower =
     snapshot && selectedTowerId !== null
-      ? snapshot.towers.find((t) => t.id === selectedTowerId) ?? null
+      ? rendererRef.current?.getTowerFromSnapshot(snapshot, selectedTowerId) ??
+        snapshot.towers.find((t) => t.id === selectedTowerId) ??
+        null
       : null;
 
   let overlayX = 0;
@@ -914,6 +947,25 @@ export const App: React.FC = () => {
     if (!social || account?.role !== 'admin') return 0;
     return social.accounts.filter((a) => a.status === 'pending').length;
   }, [social, account]);
+
+  const activeProposalCount = useMemo(
+    () => (social?.proposals ?? []).filter((p) => p.status === 'voting').length,
+    [social]
+  );
+
+  const pendingMergerCount = useMemo(
+    () =>
+      (social?.mergers ?? []).filter(
+        (m) =>
+          (m.status === 'proposed' && m.targetId === social?.meId) ||
+          (m.status === 'confirming' &&
+            ((m.proposerId === social?.meId && !m.proposerConfirmed) ||
+              (m.targetId === social?.meId && !m.targetConfirmed)))
+      ).length,
+    [social]
+  );
+
+  const myNationStatus = social?.accounts.find((a) => a.id === social.meId)?.nationStatus ?? 'active';
 
   if (!authLoaded) {
     return (
@@ -1019,6 +1071,42 @@ export const App: React.FC = () => {
               동맹
               {pendingAllianceCount > 0 && <span className="badge badge-count">{pendingAllianceCount}</span>}
             </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setWorldTab('congress')}
+            >
+              <UiIcon name="scale" size={14} />
+              의회
+              {activeProposalCount > 0 && <span className="badge badge-count">{activeProposalCount}</span>}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setWorldTab('merger')}
+            >
+              <UiIcon name="merge" size={14} />
+              합병
+              {pendingMergerCount > 0 && <span className="badge badge-count">{pendingMergerCount}</span>}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setWorldTab('history')}
+            >
+              <UiIcon name="history" size={14} />
+              역사
+            </button>
+            {myNationStatus === 'exiled' && (
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => setWorldTab('exile')}
+              >
+                <UiIcon name="exile" size={14} />
+                망명
+              </button>
+            )}
             {account.role === 'admin' && (
               <button
                 type="button"
@@ -1096,6 +1184,24 @@ export const App: React.FC = () => {
           <div className="hud-king-banner">
             <UiIcon name="unlock" size={13} />
             수도 이동 모드 활성 — 인접 거점으로 드래그하세요
+          </div>
+        )}
+        {myNationStatus === 'exiled' && (
+          <div className="hud-exile-banner" onClick={() => setWorldTab('exile')} role="button" tabIndex={0}>
+            <UiIcon name="exile" size={13} />
+            망명 정부 체제 (생산·점수 50%) — 클릭하여 임시 수도 지정
+          </div>
+        )}
+        {snapshot?.warBanned && (
+          <div className="hud-law-banner">
+            <UiIcon name="scale" size={13} />
+            세계 의회 전쟁 금지령 발효 중
+          </div>
+        )}
+        {snapshot?.productionMultiplier !== undefined && snapshot.productionMultiplier !== 1 && (
+          <div className="hud-law-banner">
+            <UiIcon name="scale" size={13} />
+            세계 의회 생산량 배율 ×{snapshot.productionMultiplier.toFixed(2)} 적용 중
           </div>
         )}
       </div>
@@ -1178,7 +1284,16 @@ export const App: React.FC = () => {
                             </button>
                           </div>
                           <div className="lb-nation-line">
+                            {p.flagColor && (
+                              <span className="flag-dot" style={{ backgroundColor: p.flagColor }} />
+                            )}
                             <span>{p.nationName || `${p.alias} 공화국`}</span>
+                            {p.nationStatus === 'exiled' && (
+                              <span className="lb-rel-tag war">망명</span>
+                            )}
+                            {p.nationStatus === 'merged' && (
+                              <span className="lb-rel-tag">합병</span>
+                            )}
                             {relTagText && !isMe && (
                               <span className={`lb-rel-tag ${isWar ? 'war' : 'ally'}`}>{relTagText}</span>
                             )}
@@ -1258,42 +1373,55 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Bottom-Right Map Controls & Reference Links */}
-      <div className="panel hud-bottom-right">
-        <div className="hud-group">
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon-only"
-            onClick={() => {
-              camRef.current.zoom = Math.min(52, camRef.current.zoom * 1.2);
+      {/* Bottom-Right Minimap, Controls & Reference Links */}
+      <div className="hud-bottom-right-stack">
+        {snapshot && snapshot.alive && (
+          <Minimap
+            snapshot={snapshot}
+            camRef={camRef}
+            canvasRef={canvasRef}
+            onJump={(wx, wy) => {
+              camRef.current.x = wx;
+              camRef.current.y = wy;
             }}
-            title="확대"
-          >
-            <UiIcon name="plus" size={14} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon-only"
-            onClick={() => {
-              camRef.current.zoom = Math.max(8, camRef.current.zoom * 0.83);
-            }}
-            title="축소"
-          >
-            <UiIcon name="minus" size={14} />
-          </button>
-        </div>
-        <div className="hud-group">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('towers')}>
-            <UiIcon name="book" size={13} />
-            건물
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('units')}>
-            병력
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('help')}>
-            <UiIcon name="help" size={13} />
-            도움말
-          </button>
+          />
+        )}
+        <div className="panel hud-bottom-right-bar">
+          <div className="hud-group">
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon-only"
+              onClick={() => {
+                camRef.current.zoom = Math.min(52, camRef.current.zoom * 1.2);
+              }}
+              title="확대"
+            >
+              <UiIcon name="plus" size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon-only"
+              onClick={() => {
+                camRef.current.zoom = Math.max(2.6, camRef.current.zoom * 0.83);
+              }}
+              title="축소"
+            >
+              <UiIcon name="minus" size={14} />
+            </button>
+          </div>
+          <div className="hud-group">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('towers')}>
+              <UiIcon name="book" size={13} />
+              건물
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('units')}>
+              병력
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('help')}>
+              <UiIcon name="help" size={13} />
+              도움말
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1393,6 +1521,18 @@ export const App: React.FC = () => {
           onAction={sendSocialAction}
           onOpenModal={setSocialModal}
           onNotify={(kind, title, detail) => pushNotice(kind, title, detail)}
+        />
+      )}
+
+      {social && (
+        <WorldSystemsModal
+          openTab={worldTab}
+          social={social}
+          snapshot={snapshot}
+          onChangeTab={setWorldTab}
+          onClose={() => setWorldTab(null)}
+          onAction={sendSocialAction}
+          onPanToTower={(tid) => panToTower(tid, 22)}
         />
       )}
 

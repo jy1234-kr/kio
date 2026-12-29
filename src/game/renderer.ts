@@ -8,6 +8,8 @@ import {
   ForceSnapshot,
   GRID_SIZE,
   GameSnapshot,
+  MAP_REGION_LABELS,
+  MapRegion,
   TEAM_HEX,
   TEAM_RGB,
   TICKS_PER_SECOND,
@@ -17,8 +19,11 @@ import {
   TowerSnapshot,
   UnitType,
   adjustColor,
+  getRegionBounds,
   getTowerNeighbors,
   getTowerRangedDistance,
+  towerBaseType,
+  towerDefaultUnits,
   towerWorldPos,
   towerXYFromId,
 } from './types';
@@ -81,6 +86,8 @@ function teamColorCode(team: TeamColor): number {
 export class KiometRenderer {
   private neighborCache: number[][] = [];
   private worldPosCache: [number, number][] = [];
+  private baseTowerCache: TowerSnapshot[] = [];
+  private expandedTowers: TowerSnapshot[] = [];
   private bgShader: KiometBackgroundShader;
   private teamCodes: Uint8Array;
   private visibilityBuf: Float32Array;
@@ -89,21 +96,63 @@ export class KiometRenderer {
   private bgCtx: CanvasRenderingContext2D;
   private lastBgTick = -1;
   private lastBgMeId = -1;
+  private lastExpandedTick = -1;
 
   constructor() {
     const total = GRID_SIZE * GRID_SIZE;
     for (let id = 0; id < total; id++) {
       this.neighborCache.push(getTowerNeighbors(id));
       this.worldPosCache.push(towerWorldPos(id));
+      const base: TowerSnapshot = {
+        id,
+        type: towerBaseType(id),
+        ownerId: null,
+        units: towerDefaultUnits(id),
+        supply: null,
+        empTicks: 0,
+        genProgress: 0,
+      };
+      this.baseTowerCache.push(base);
+      this.expandedTowers.push(base);
     }
     this.teamCodes = new Uint8Array(total);
     this.visibilityBuf = new Float32Array(total);
     this.bgShader = new KiometBackgroundShader();
 
     this.bgCanvas = document.createElement('canvas');
-    this.bgCanvas.width = GRID_SIZE * 4;
-    this.bgCanvas.height = GRID_SIZE * 4;
+    // Cap fallback 2D canvas size for fast software rendering on 108x108 maps
+    const fbSize = Math.min(256, GRID_SIZE * 3);
+    this.bgCanvas.width = fbSize;
+    this.bgCanvas.height = fbSize;
     this.bgCtx = this.bgCanvas.getContext('2d')!;
+  }
+
+  public expandTowers(snapshot: GameSnapshot): TowerSnapshot[] {
+    if (!snapshot.sparseTowers) {
+      return snapshot.towers;
+    }
+    if (this.lastExpandedTick !== snapshot.tick) {
+      const total = GRID_SIZE * GRID_SIZE;
+      for (let id = 0; id < total; id++) {
+        this.expandedTowers[id] = this.baseTowerCache[id];
+      }
+      for (let i = 0; i < snapshot.towers.length; i++) {
+        const t = snapshot.towers[i];
+        if (t.id >= 0 && t.id < total) {
+          this.expandedTowers[t.id] = t;
+        }
+      }
+      this.lastExpandedTick = snapshot.tick;
+    }
+    return this.expandedTowers;
+  }
+
+  public getTowerFromSnapshot(snapshot: GameSnapshot, id: number): TowerSnapshot | null {
+    if (id < 0 || id >= GRID_SIZE * GRID_SIZE) return null;
+    if (snapshot.sparseTowers) {
+      return this.expandTowers(snapshot)[id] ?? this.baseTowerCache[id];
+    }
+    return snapshot.towers.find((t) => t.id === id) ?? null;
   }
 
   public getWorldPos(id: number): [number, number] {
@@ -162,7 +211,7 @@ export class KiometRenderer {
     return bestId;
   }
 
-  private computeVisibility(snapshot: GameSnapshot): Float32Array {
+  private computeVisibility(snapshot: GameSnapshot, allTowers: TowerSnapshot[]): Float32Array {
     const vis = this.visibilityBuf;
     if (!snapshot.alive) {
       // Spectating mode reveals the live world for the title screen background
@@ -174,7 +223,9 @@ export class KiometRenderer {
     const me = snapshot.players.find((p) => p.id === snapshot.meId);
     const alliedSet = new Set<number>([snapshot.meId, ...(me?.allies ?? [])]);
 
-    for (const t of snapshot.towers) {
+    // Iterate only sparse/owned list when available (huge speedup on 108x108 maps!)
+    const scanList = snapshot.sparseTowers ? snapshot.towers : allTowers;
+    for (const t of scanList) {
       if (t.ownerId !== null && alliedSet.has(t.ownerId)) {
         const [tx, ty] = this.worldPosCache[t.id];
         const radius = TOWER_SPECS[t.type].sensorRadius;
@@ -201,7 +252,7 @@ export class KiometRenderer {
     return vis;
   }
 
-  private updateFallbackBg(snapshot: GameSnapshot, visibility: Float32Array): void {
+  private updateFallbackBg(snapshot: GameSnapshot, allTowers: TowerSnapshot[], visibility: Float32Array): void {
     const w = this.bgCanvas.width;
     const h = this.bgCanvas.height;
     const img = this.bgCtx.createImageData(w, h);
@@ -211,8 +262,8 @@ export class KiometRenderer {
     const baseB = 64;
 
     const towerOwner = new Array<TeamColor>(GRID_SIZE * GRID_SIZE);
-    for (let i = 0; i < snapshot.towers.length; i++) {
-      towerOwner[snapshot.towers[i].id] = getTeamColor(snapshot, snapshot.towers[i].ownerId);
+    for (let i = 0; i < allTowers.length; i++) {
+      towerOwner[allTowers[i].id] = getTeamColor(snapshot, allTowers[i].ownerId);
     }
 
     const scale = (GRID_SIZE * TOWER_CONVERSION) / w;
@@ -291,17 +342,28 @@ export class KiometRenderer {
     opts: RenderOptions
   ): void {
     const worldSize = GRID_SIZE * TOWER_CONVERSION;
-    const visibility = this.computeVisibility(snapshot);
+    const allTowers = this.expandTowers(snapshot);
+    const visibility = this.computeVisibility(snapshot, allTowers);
 
     if (this.lastBgTick !== snapshot.tick || this.lastBgMeId !== snapshot.meId) {
-      for (let i = 0; i < snapshot.towers.length; i++) {
-        const t = snapshot.towers[i];
-        this.teamCodes[t.id] = teamColorCode(getTeamColor(snapshot, t.ownerId));
+      if (snapshot.sparseTowers) {
+        this.teamCodes.fill(0);
+        for (let i = 0; i < snapshot.towers.length; i++) {
+          const t = snapshot.towers[i];
+          if (t.ownerId !== null) {
+            this.teamCodes[t.id] = teamColorCode(getTeamColor(snapshot, t.ownerId));
+          }
+        }
+      } else {
+        for (let i = 0; i < allTowers.length; i++) {
+          const t = allTowers[i];
+          this.teamCodes[t.id] = teamColorCode(getTeamColor(snapshot, t.ownerId));
+        }
       }
       if (this.bgShader.supported) {
         this.bgShader.updateTexture(this.teamCodes, visibility);
       } else {
-        this.updateFallbackBg(snapshot, visibility);
+        this.updateFallbackBg(snapshot, allTowers, visibility);
       }
       this.lastBgTick = snapshot.tick;
       this.lastBgMeId = snapshot.meId;
@@ -339,31 +401,61 @@ export class KiometRenderer {
     const minY = cam.y - height / 2 / cam.zoom - pad;
     const maxY = cam.y + height / 2 / cam.zoom + pad;
 
-    const towerMap = new Map<number, TowerSnapshot>();
-    for (const t of snapshot.towers) towerMap.set(t.id, t);
+    const minGx = Math.max(0, Math.floor(minX / TOWER_CONVERSION) - 1);
+    const maxGx = Math.min(GRID_SIZE - 1, Math.ceil(maxX / TOWER_CONVERSION) + 1);
+    const minGy = Math.max(0, Math.floor(minY / TOWER_CONVERSION) - 1);
+    const maxGy = Math.min(GRID_SIZE - 1, Math.ceil(maxY / TOWER_CONVERSION) + 1);
 
-    // 2. Original subtle pill-capped road network
-    ctx.lineCap = 'round';
-    ctx.lineWidth = 0.24;
-    ctx.beginPath();
-    for (const t of snapshot.towers) {
-      const [x1, y1] = this.worldPosCache[t.id];
-      if (x1 < minX || x1 > maxX || y1 < minY || y1 > maxY) continue;
-      if (visibility[t.id] <= 0.12) continue;
-      for (const nid of this.neighborCache[t.id]) {
-        if (nid <= t.id) continue;
-        if (visibility[nid] <= 0.08) continue;
-        const [x2, y2] = this.worldPosCache[nid];
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
+    // 1b. Congress protected region subtle overlays
+    if (snapshot.protectedRegions && snapshot.protectedRegions.length > 0) {
+      ctx.save();
+      for (const region of snapshot.protectedRegions as MapRegion[]) {
+        const b = getRegionBounds(region);
+        ctx.fillStyle = 'rgba(116, 185, 255, 0.04)';
+        ctx.fillRect(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+        ctx.strokeStyle = 'rgba(116, 185, 255, 0.42)';
+        ctx.lineWidth = Math.max(0.28, 1.4 / cam.zoom);
+        ctx.setLineDash([1.6, 1.1]);
+        ctx.strokeRect(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+        ctx.setLineDash([]);
+        if (cam.zoom < 18) {
+          ctx.fillStyle = 'rgba(170, 214, 255, 0.65)';
+          ctx.font = `bold ${Math.max(2.2, 11 / cam.zoom)}px system-ui, sans-serif`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText(`보호: ${MAP_REGION_LABELS[region]}`, b.x1 + 2.5, b.y1 + 2.5);
+        }
       }
+      ctx.restore();
     }
-    ctx.strokeStyle = 'rgba(205, 220, 235, 0.085)';
-    ctx.stroke();
+
+    // 2. Original subtle pill-capped road network (grid-culled O(visible))
+    if (cam.zoom >= 5.2) {
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 0.24;
+      ctx.beginPath();
+      for (let gy = minGy; gy <= maxGy; gy++) {
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          const id = gy * GRID_SIZE + gx;
+          if (visibility[id] <= 0.12) continue;
+          const [x1, y1] = this.worldPosCache[id];
+          for (const nid of this.neighborCache[id]) {
+            if (nid <= id) continue;
+            if (visibility[nid] <= 0.08) continue;
+            const [x2, y2] = this.worldPosCache[nid];
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+          }
+        }
+      }
+      ctx.strokeStyle = 'rgba(205, 220, 235, 0.085)';
+      ctx.stroke();
+    }
 
     // 3. Highlighted supply lines (exact road.frag pill glow + scrolling pulse)
     const timeSec = opts.now * 0.001;
-    for (const t of snapshot.towers) {
+    const supplyScan = snapshot.sparseTowers ? snapshot.towers : allTowers;
+    for (const t of supplyScan) {
       if (!t.supply || t.supply.length < 2) continue;
       if (t.ownerId !== snapshot.meId) continue;
       const show = opts.showAllSupplies || opts.selectedTowerId === t.id || opts.hoveredTowerId === t.id;
@@ -373,7 +465,7 @@ export class KiometRenderer {
 
     // 4. Ranged weapon range ring (Artillery, Silo, Launcher)
     if (opts.selectedTowerId !== null) {
-      const sel = towerMap.get(opts.selectedTowerId);
+      const sel = allTowers[opts.selectedTowerId];
       if (sel) {
         const range = getTowerRangedDistance(sel.type);
         if (range !== null) {
@@ -414,19 +506,24 @@ export class KiometRenderer {
       }
     }
 
-    // 6. Towers (exact client/src/color.rs hollow neutral + highlighted owned styling)
-    for (const t of snapshot.towers) {
-      const [tx, ty] = this.worldPosCache[t.id];
-      if (tx < minX || tx > maxX || ty < minY || ty > maxY) continue;
-      const vis = visibility[t.id];
-      if (vis <= 0.05) continue;
+    // 6. Towers (grid-culled O(visible) — crisp original Kiomet hollow neutral & filled owned styling)
+    const zoomedWayOut = cam.zoom < 5.5;
+    for (let gy = minGy; gy <= maxGy; gy++) {
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const id = gy * GRID_SIZE + gx;
+        const t = allTowers[id];
+        if (!t) continue;
+        if (zoomedWayOut && t.ownerId === null && (t.units.Ruler ?? 0) === 0) continue;
+        const vis = visibility[id];
+        if (vis <= 0.05) continue;
+        const [tx, ty] = this.worldPosCache[id];
 
-      const isSelected = opts.selectedTowerId === t.id;
-      const isHovered = opts.hoveredTowerId === t.id;
-      const team = getTeamColor(snapshot, t.ownerId);
-      const baseHex = TEAM_HEX[team];
-      const active = t.empTicks === 0;
-      const boost = 0.1 + (isSelected ? 0.1 : 0) + (isHovered ? 0.05 : 0) - (active ? 0 : 0.15);
+        const isSelected = opts.selectedTowerId === t.id;
+        const isHovered = opts.hoveredTowerId === t.id;
+        const team = getTeamColor(snapshot, t.ownerId);
+        const baseHex = TEAM_HEX[team];
+        const active = t.empTicks === 0;
+        const boost = 0.1 + (isSelected ? 0.1 : 0) + (isHovered ? 0.05 : 0) - (active ? 0 : 0.15);
       const stroke = t.empTicks > 0 ? '#74e4ff' : adjustColor(baseHex, boost);
       const fill = team === 'Gray' ? null : adjustColor(baseHex, active ? 0 : -0.15);
 
@@ -511,12 +608,24 @@ export class KiometRenderer {
         ctx.restore();
       }
 
-      // Original Kiomet mini vector unit pips beneath/around tower (no bulky pill boxes)
-      if (cam.zoom >= 10) {
-        this.drawTowerUnitPips(ctx, t, team, stroke, fill);
-      }
+        // Temporary capital marker for exiled governments
+        if (snapshot.tempCapitalTowerId === t.id && (t.units.Ruler ?? 0) === 0 && t.ownerId === snapshot.meId) {
+          ctx.beginPath();
+          ctx.arc(0, 0, 1.48, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(216, 181, 102, ${0.55 + 0.35 * Math.sin(timeSec * 4)})`;
+          ctx.lineWidth = 0.1;
+          ctx.setLineDash([0.32, 0.22]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
-      ctx.restore();
+        // Original Kiomet mini vector unit pips beneath/around tower (no bulky pill boxes)
+        if (cam.zoom >= 10) {
+          this.drawTowerUnitPips(ctx, t, team, stroke, fill);
+        }
+
+        ctx.restore();
+      }
     }
 
     // 7. Moving Forces (smoothly interpolated between server ticks)

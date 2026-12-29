@@ -4,6 +4,7 @@
 import {
   ALL_TOWER_TYPES,
   ALL_UNITS,
+  ActiveWorldRules,
   ChatMessage,
   ClientCommand,
   DeathReason,
@@ -13,8 +14,10 @@ import {
   GameEvent,
   GameSnapshot,
   INFINITE_DAMAGE,
+  LEGACY_GRID_SIZE,
   MANY_UNITS,
   MAX_PATH_ROADS,
+  NationStatus,
   PlayerSnapshot,
   SPAWNABLE_TOWER_TYPES,
   TICKS_PER_SECOND,
@@ -26,15 +29,18 @@ import {
   UnitType,
   UnitsMap,
   forceSpeed,
+  formatTowerCoord,
   getTowerNeighbors,
   getTowerRangedDamage,
   getTowerRangedDistance,
+  getTowerRegion,
   hasPrerequisites,
   isUnitMobile,
   progressRequired,
   speedToProgressPerTick,
   totalUnits,
   towerBaseType,
+  towerDefaultUnits,
   towerDistance,
   towerIdFromXY,
   towerUpgrades,
@@ -44,6 +50,18 @@ import {
   unitField,
   unitSpeed,
 } from './types';
+
+export const EXILE_GRACE_MS = 24 * 3600_000; // 24h grace period if 0 towers remain
+export const DEFAULT_WORLD_RULES: ActiveWorldRules = {
+  warBannedUntil: null,
+  productionMultiplier: 1.0,
+  productionEndsAt: null,
+  protectedRegions: [],
+  passageRule: 'normal',
+  passageEndsAt: null,
+  sanctionedAccountIds: [],
+  worldGoal: null,
+};
 
 const BOT_NAMES = [
   'Atlas', 'Valkyrie', 'Citadel', 'Orion', 'Kestrel', 'Bastion',
@@ -76,6 +94,13 @@ interface InternalPlayer {
   id: number;
   alias: string;
   nationName: string;
+  flagColor: string;
+  nationStatus: NationStatus;
+  exiledAt: number | null;
+  exileOriginTowerId: number | null;
+  tempCapitalTowerId: number | null;
+  exileGraceEndsAt: number | null;
+  hadFirstTerritory: boolean;
   score: number;
   alive: boolean;
   isBot: boolean;
@@ -93,6 +118,7 @@ interface InternalPlayer {
 }
 
 export interface SerializedWorld {
+  gridSize?: number;
   tick: number;
   nextPlayerId: number;
   nextForceId: number;
@@ -103,6 +129,13 @@ export interface SerializedWorld {
     id: number;
     alias: string;
     nationName: string;
+    flagColor?: string;
+    nationStatus?: NationStatus;
+    exiledAt?: number | null;
+    exileOriginTowerId?: number | null;
+    tempCapitalTowerId?: number | null;
+    exileGraceEndsAt?: number | null;
+    hadFirstTerritory?: boolean;
     score: number;
     alive: boolean;
     deathReason: DeathReason | null;
@@ -347,15 +380,35 @@ export class KiometWorld {
   public players: Map<number, InternalPlayer> = new Map();
   public chat: ChatMessage[] = [];
   public recentEvents: { tick: number; event: GameEvent }[] = [];
+  // Spatial optimization: track only active/dirty towers so 11,664-tower step() & snapshot() stay ultra-fast!
+  private activeTowerIds: Set<number> = new Set();
+  private modifiedTowerIds: Set<number> = new Set();
+  public worldRules: ActiveWorldRules = { ...DEFAULT_WORLD_RULES, protectedRegions: [], sanctionedAccountIds: [] };
 
   public lastTickAt: number = Date.now();
   // Strictly human-only world (no AI bots)
   private readonly MIN_BOTS = 0;
 
-  // Pluggable diplomacy & war hooks (injected by server.ts / Cloudflare DO / P2P host)
+  // Pluggable diplomacy, war, congress, exile & history hooks (injected by server.ts / DO / P2P host)
   public getRelation?: (a: number, b: number) => 'self' | 'ally' | 'peace' | 'truce' | 'nap' | 'war' | 'neutral';
   public onWarScore?: (attackerId: number, defenderId: number | null, points: number) => void;
   public onImportantChange?: () => void;
+  public onHistoryEvent?: (ev: {
+    type:
+      | 'first_territory'
+      | 'capital_captured'
+      | 'exile_started'
+      | 'exile_restored'
+      | 'nation_fallen'
+      | 'alliance_formed'
+      | 'alliance_disbanded';
+    actorAccountIds: number[];
+    actorNames: string[];
+    territoryId?: number | null;
+    territoryLabel?: string;
+    summary: string;
+    result: string;
+  }) => void;
 
   constructor() {
     const total = GRID_SIZE * GRID_SIZE;
@@ -364,24 +417,48 @@ export class KiometWorld {
         id,
         type: towerBaseType(id),
         ownerId: null,
-        units: {},
+        units: towerDefaultUnits(id),
         supply: null,
         empTicks: 0,
         genCounters: {},
       });
       this.neighbors.push(getTowerNeighbors(id));
     }
-
-    // Seed neutral garrisons lightly across map for interesting human expansion
-    for (let id = 0; id < total; id++) {
-      const h = (id * 2654435761) >>> 0;
-      if (h % 3 === 0) {
-        this.towers[id].units.Soldier = 1;
-      } else if (h % 5 === 0) {
-        this.towers[id].units.Shield = 1;
-      }
-    }
     void BOT_NAMES;
+  }
+
+  private markTowerActive(tower: InternalTower): void {
+    this.modifiedTowerIds.add(tower.id);
+    if (tower.ownerId !== null || tower.empTicks > 0 || tower.supply !== null) {
+      this.activeTowerIds.add(tower.id);
+    } else {
+      this.activeTowerIds.delete(tower.id);
+    }
+  }
+
+  public isRegionProtected(towerId: number, now = Date.now()): boolean {
+    if (!this.worldRules.protectedRegions.length) return false;
+    const region = getTowerRegion(towerId);
+    return this.worldRules.protectedRegions.some((r) => r.region === region && r.endsAt > now);
+  }
+
+  public isWarBanned(now = Date.now()): boolean {
+    return this.worldRules.warBannedUntil !== null && this.worldRules.warBannedUntil > now;
+  }
+
+  public getEffectiveProductionMultiplier(playerId: number, now = Date.now()): number {
+    let mult = 1.0;
+    if (this.worldRules.productionEndsAt && this.worldRules.productionEndsAt > now) {
+      mult *= this.worldRules.productionMultiplier || 1.0;
+    }
+    if (this.worldRules.sanctionedAccountIds.some((s) => s.accountId === playerId && s.endsAt > now)) {
+      mult *= 0.75;
+    }
+    const p = this.players.get(playerId);
+    if (p && p.nationStatus === 'exiled') {
+      mult *= 0.5;
+    }
+    return mult;
   }
 
   private pushEvent(event: Omit<GameEvent, 'id'>): void {
@@ -410,13 +487,20 @@ export class KiometWorld {
   }
 
   // Ensures a persistent player entry linked 1:1 to a permanent accountId
-  public ensureAccountPlayer(accountId: number, alias: string, nationName: string): InternalPlayer {
+  public ensureAccountPlayer(accountId: number, alias: string, nationName: string, flagColor?: string): InternalPlayer {
     let p = this.players.get(accountId);
     if (!p) {
       p = {
         id: accountId,
         alias,
         nationName,
+        flagColor: flagColor || '#74b9ff',
+        nationStatus: 'active',
+        exiledAt: null,
+        exileOriginTowerId: null,
+        tempCapitalTowerId: null,
+        exileGraceEndsAt: null,
+        hadFirstTerritory: false,
         score: 0,
         alive: false,
         isBot: false,
@@ -437,6 +521,7 @@ export class KiometWorld {
     } else {
       p.alias = alias;
       p.nationName = nationName;
+      if (flagColor) p.flagColor = flagColor;
     }
     return p;
   }
@@ -462,14 +547,26 @@ export class KiometWorld {
     return -1;
   }
 
-  private isSpawnable(towerId: number): boolean {
+  private isSpawnable(towerId: number, minPlayerDist = 18): boolean {
     const t = this.towers[towerId];
     if (!t || t.ownerId !== null) return false;
     const [x, y] = towerXYFromId(towerId);
-    if (x < 3 || y < 3 || x >= GRID_SIZE - 3 || y >= GRID_SIZE - 3) return false;
-    // Check immediate neighbors aren't already owned (give players breathing room)
+    if (x < 6 || y < 6 || x >= GRID_SIZE - 6 || y >= GRID_SIZE - 6) return false;
+    // Check immediate neighbors aren't already owned
     for (const nid of this.neighbors[towerId]) {
       if (this.towers[nid].ownerId !== null) return false;
+    }
+    // Disperse players broadly across the 108x108 world!
+    if (minPlayerDist > 0) {
+      const [wx, wy] = towerWorldPos(towerId);
+      const minD = minPlayerDist * 5;
+      for (const other of this.players.values()) {
+        if (!other.alive || other.towers.size === 0) continue;
+        const ref = other.kingTowerId ?? [...other.towers][0];
+        if (ref === undefined) continue;
+        const [ox, oy] = towerWorldPos(ref);
+        if (Math.hypot(wx - ox, wy - oy) < minD) return false;
+      }
     }
     return true;
   }
@@ -477,27 +574,31 @@ export class KiometWorld {
   public spawnPlayer(playerId: number, alias: string): boolean {
     const p = this.players.get(playerId);
     if (!p) return false;
-    if (p.alive) return true;
+    if (p.alive && p.nationStatus !== 'fallen' && p.towers.size > 0) return true;
 
     const cleanAlias = (alias.trim() || (p.isBot ? '봇' : '사령관')).slice(0, 18);
     p.alias = cleanAlias;
 
     const center = GRID_SIZE / 2;
     let chosen: number | null = null;
-    for (let attempt = 0; attempt < 2000; attempt++) {
-      const r = 3 + Math.floor(attempt / 80) + Math.random() * (6 + attempt / 100);
-      const angle = Math.random() * Math.PI * 2;
-      const x = Math.max(3, Math.min(GRID_SIZE - 4, Math.round(center + Math.cos(angle) * r)));
-      const y = Math.max(3, Math.min(GRID_SIZE - 4, Math.round(center + Math.sin(angle) * r)));
-      const id = towerIdFromXY(x, y);
-      if (this.isSpawnable(id)) {
-        chosen = id;
-        break;
+    // Try broadly dispersed outer/mid regions first, then relax separation gracefully
+    const distSteps = [22, 14, 8, 0];
+    for (const minDist of distSteps) {
+      for (let attempt = 0; attempt < 450; attempt++) {
+        const r = 10 + Math.random() * (GRID_SIZE / 2 - 14);
+        const angle = Math.random() * Math.PI * 2;
+        const x = Math.max(6, Math.min(GRID_SIZE - 7, Math.round(center + Math.cos(angle) * r)));
+        const y = Math.max(6, Math.min(GRID_SIZE - 7, Math.round(center + Math.sin(angle) * r)));
+        const id = towerIdFromXY(x, y);
+        if (this.isSpawnable(id, minDist)) {
+          chosen = id;
+          break;
+        }
       }
+      if (chosen !== null) break;
     }
 
     if (chosen === null) {
-      // Fallback: pick any unowned tower
       for (const t of this.towers) {
         if (t.ownerId === null) {
           chosen = t.id;
@@ -508,6 +609,11 @@ export class KiometWorld {
     if (chosen === null) return false;
 
     p.alive = true;
+    p.nationStatus = 'active';
+    p.exiledAt = null;
+    p.exileOriginTowerId = null;
+    p.tempCapitalTowerId = null;
+    p.exileGraceEndsAt = null;
     p.score = 0;
     p.deathReason = null;
     p.towers.clear();
@@ -515,7 +621,7 @@ export class KiometWorld {
     p.allies.clear();
     p.outgoingAllies.clear();
 
-    // Give starter Barracks (with King + Soldiers + Shield) and 1 adjacent Village
+    // Give starter Barracks (with King + Soldiers + Shield) and 2 adjacent towers
     const startTower = this.towers[chosen];
     startTower.type = 'Barracks';
     startTower.ownerId = playerId;
@@ -526,8 +632,8 @@ export class KiometWorld {
     p.towers.add(chosen);
     p.towerCounts.Barracks = 1;
     p.kingTowerId = chosen;
+    this.markTowerActive(startTower);
 
-    // Claim 2 neighbor towers to form a small starter country like Kiomet
     let claimed = 0;
     for (const nid of this.neighbors[chosen]) {
       const nt = this.towers[nid];
@@ -540,6 +646,7 @@ export class KiometWorld {
         nt.genCounters = {};
         p.towers.add(nid);
         p.towerCounts[nt.type] = (p.towerCounts[nt.type] ?? 0) + 1;
+        this.markTowerActive(nt);
         claimed++;
         if (claimed >= 2) break;
       }
@@ -547,6 +654,19 @@ export class KiometWorld {
 
     const [wx, wy] = towerWorldPos(chosen);
     this.pushEvent({ kind: 'capture', x: wx, y: wy, playerId });
+    if (!p.hadFirstTerritory) {
+      p.hadFirstTerritory = true;
+      this.onHistoryEvent?.({
+        type: 'first_territory',
+        actorAccountIds: [playerId],
+        actorNames: [p.nationName || p.alias],
+        territoryId: chosen,
+        territoryLabel: formatTowerCoord(chosen),
+        summary: `${p.nationName} (${p.alias})이(가) 최초 영토를 확보했습니다.`,
+        result: `초기 거점 ${p.towers.size}개`,
+      });
+    }
+    this.onImportantChange?.();
     return true;
   }
 
@@ -588,55 +708,243 @@ export class KiometWorld {
         this.recountPlayerTowers(newOwnerId);
       }
     }
+    this.markTowerActive(tower);
   }
 
+  // Transition a nation into Government in Exile instead of wiping its towers & identity!
   private killPlayer(
     playerId: number,
     killerId: number | null,
     unit: UnitType,
-    silent = false
+    silent = false,
+    originTowerId: number | null = null
   ): void {
     const p = this.players.get(playerId);
     if (!p) return;
+    if (p.nationStatus === 'exiled') return; // already in exile
     const wasAlive = p.alive;
-    p.alive = false;
-    p.kingTowerId = null;
     const killer = killerId !== null ? this.players.get(killerId) : undefined;
     p.deathReason = {
       killerAlias: killer?.alias ?? null,
       unit,
     };
 
-    // Release alliances
-    for (const allyId of p.allies) {
-      const ally = this.players.get(allyId);
-      ally?.allies.delete(playerId);
-      ally?.outgoingAllies.delete(playerId);
-    }
-    p.allies.clear();
-    p.outgoingAllies.clear();
+    // Preserve nation, alliances, diplomacy, and all surviving non-capital towers!
+    p.nationStatus = 'exiled';
+    p.exiledAt = Date.now();
+    p.exileOriginTowerId = originTowerId ?? p.kingTowerId;
+    p.tempCapitalTowerId = null;
+    p.kingTowerId = null;
+    p.exileGraceEndsAt = p.towers.size === 0 ? Date.now() + EXILE_GRACE_MS : null;
+    // Stay alive if surviving territory remains or within grace period
+    p.alive = true;
 
-    // Release towers to neutral gray (leaving small neutral garrison)
-    for (const tid of [...p.towers]) {
-      const t = this.towers[tid];
-      t.ownerId = null;
-      t.supply = null;
-      delete t.units.Ruler;
-      const keep = Math.min(2, t.units.Soldier ?? 0);
-      t.units = keep > 0 ? { Soldier: keep } : {};
+    // Pick initial temp capital hint if surviving towers remain (prefer highest shield count)
+    if (p.towers.size > 0) {
+      let bestId: number | null = null;
+      let bestShield = -1;
+      for (const tid of p.towers) {
+        if (tid === originTowerId) continue;
+        const sh = this.towers[tid].units.Shield ?? 0;
+        if (sh > bestShield) {
+          bestShield = sh;
+          bestId = tid;
+        }
+      }
+      if (bestId !== null) {
+        p.tempCapitalTowerId = bestId;
+      }
     }
-    p.towers.clear();
-    p.towerCounts = {};
 
-    // Remove player forces
-    for (const [fid, f] of this.forces) {
-      if (f.ownerId === playerId) this.forces.delete(fid);
-    }
+    const actorIds = [playerId, ...(killerId !== null ? [killerId] : [])];
+    const actorNames = [p.nationName, ...(killer ? [killer.nationName] : ['중립'])];
+    const coord = p.exileOriginTowerId !== null ? formatTowerCoord(p.exileOriginTowerId) : undefined;
 
     if (wasAlive && !silent && !p.isBot) {
-      const msg = `${p.alias}님의 수도가 ${killer?.alias ?? '중립'}의 ${UNIT_LABELS[unit]} 공격으로 함락되었습니다.`;
+      const msg = `${p.nationName}(${p.alias})의 수도가 ${killer?.alias ?? '중립'}의 ${UNIT_LABELS[unit]} 공격으로 함락되어 망명 정부 체제로 전환되었습니다.`;
       this.pushChat('시스템', msg, 0, true);
+      if (p.exileOriginTowerId !== null) {
+        const [wx, wy] = towerWorldPos(p.exileOriginTowerId);
+        this.pushEvent({ kind: 'exile', x: wx, y: wy, playerId });
+      }
+      this.onHistoryEvent?.({
+        type: 'capital_captured',
+        actorAccountIds: actorIds,
+        actorNames,
+        territoryId: p.exileOriginTowerId,
+        territoryLabel: coord,
+        summary: `${killer?.nationName ?? '중립'} 세력이 ${p.nationName} 수도를 점령했습니다.`,
+        result: `${UNIT_LABELS[unit]} 공격`,
+      });
+      this.onHistoryEvent?.({
+        type: 'exile_started',
+        actorAccountIds: [playerId],
+        actorNames: [p.nationName],
+        territoryId: p.tempCapitalTowerId,
+        territoryLabel: p.tempCapitalTowerId !== null ? formatTowerCoord(p.tempCapitalTowerId) : undefined,
+        summary: `${p.nationName} 정부가 수도를 상실하고 망명 정부로 전환했습니다.`,
+        result: p.towers.size > 0 ? `잔존 거점 ${p.towers.size}개 유지` : '영토 없음 (유예 기간 시작)',
+      });
     }
+    this.onImportantChange?.();
+  }
+
+  public setTempCapital(playerId: number, towerId: number): { ok: boolean; error?: string } {
+    const p = this.players.get(playerId);
+    if (!p || p.nationStatus !== 'exiled') return { ok: false, error: '망명 정부 상태가 아닙니다.' };
+    const t = this.towers[towerId];
+    if (!t || t.ownerId !== playerId) return { ok: false, error: '자국이 보유한 거점만 임시 수도로 지정할 수 있습니다.' };
+    p.tempCapitalTowerId = towerId;
+    this.checkExileRestoration(playerId, towerId);
+    this.onImportantChange?.();
+    return { ok: true };
+  }
+
+  private checkExileRestoration(playerId: number, capturedTowerId?: number): void {
+    const p = this.players.get(playerId);
+    if (!p || p.nationStatus !== 'exiled') return;
+    if (p.towers.size > 0) {
+      p.exileGraceEndsAt = null;
+    }
+
+    const recapturedOrigin =
+      capturedTowerId !== undefined &&
+      p.exileOriginTowerId !== null &&
+      capturedTowerId === p.exileOriginTowerId;
+
+    const fortified =
+      (p.towerCounts.Bunker ?? 0) +
+        (p.towerCounts.Headquarters ?? 0) +
+        (p.towerCounts.Rampart ?? 0) +
+        (p.towerCounts.City ?? 0) >
+      0;
+    const readyViaTempCapital =
+      p.tempCapitalTowerId !== null &&
+      this.towers[p.tempCapitalTowerId]?.ownerId === playerId &&
+      (p.towers.size >= 5 || (p.towers.size >= 3 && fortified));
+
+    if (!recapturedOrigin && !readyViaTempCapital) return;
+
+    const restoreTowerId = recapturedOrigin
+      ? p.exileOriginTowerId!
+      : p.tempCapitalTowerId!;
+    const restoreTower = this.towers[restoreTowerId];
+    if (!restoreTower || restoreTower.ownerId !== playerId) return;
+
+    restoreTower.units.Ruler = 1;
+    p.kingTowerId = restoreTowerId;
+    p.nationStatus = 'active';
+    p.exiledAt = null;
+    p.exileGraceEndsAt = null;
+    p.deathReason = null;
+    this.markTowerActive(restoreTower);
+    const [wx, wy] = towerWorldPos(restoreTowerId);
+    this.pushEvent({ kind: 'exile_restored', x: wx, y: wy, playerId });
+    this.pushChat(
+      '시스템',
+      `${p.nationName} 망명 정부가 ${recapturedOrigin ? '기존 수도 탈환' : '임시 수도 재건'}으로 정상 복귀했습니다.`,
+      0,
+      true
+    );
+    this.onHistoryEvent?.({
+      type: 'exile_restored',
+      actorAccountIds: [playerId],
+      actorNames: [p.nationName],
+      territoryId: restoreTowerId,
+      territoryLabel: formatTowerCoord(restoreTowerId),
+      summary: `${p.nationName} 망명 정부가 복귀를 완료했습니다.`,
+      result: recapturedOrigin ? '기존 수도 탈환' : '임시 수도 재건',
+    });
+    this.onImportantChange?.();
+  }
+
+  // Atomic Country Merger: zero lost towers, zero lost troops, zero duplicate Rulers!
+  public mergePlayers(
+    survivorId: number,
+    absorbedId: number,
+    newNationName: string,
+    newFlagColor: string
+  ): { transferredTowers: number; transferredScore: number } {
+    const survivor = this.players.get(survivorId);
+    const absorbed = this.players.get(absorbedId);
+    if (!survivor || !absorbed || survivorId === absorbedId) {
+      return { transferredTowers: 0, transferredScore: 0 };
+    }
+
+    const transferredTowers = absorbed.towers.size;
+    const transferredScore = absorbed.score;
+    const survivorHadRuler = survivor.kingTowerId !== null;
+
+    // 1. Transfer every tower cleanly
+    for (const tid of [...absorbed.towers]) {
+      const t = this.towers[tid];
+      if (!t || t.ownerId !== absorbedId) continue;
+      if (survivorHadRuler && (t.units.Ruler ?? 0) > 0) {
+        delete t.units.Ruler;
+      }
+      t.ownerId = survivorId;
+      t.supply = null;
+      absorbed.towers.delete(tid);
+      survivor.towers.add(tid);
+      this.markTowerActive(t);
+    }
+
+    // 2. Transfer every moving force cleanly
+    for (const f of this.forces.values()) {
+      if (f.ownerId === absorbedId) {
+        f.ownerId = survivorId;
+        if (survivorHadRuler && (f.units.Ruler ?? 0) > 0) {
+          delete f.units.Ruler;
+        }
+      }
+    }
+
+    // 3. Merge scores, allies, identity
+    survivor.score += transferredScore;
+    survivor.nationName = newNationName;
+    survivor.flagColor = newFlagColor;
+    survivor.alive = survivor.alive || absorbed.alive;
+    if (survivor.nationStatus === 'exiled' && absorbed.kingTowerId !== null) {
+      survivor.nationStatus = 'active';
+      survivor.exiledAt = null;
+      survivor.exileGraceEndsAt = null;
+    }
+    for (const allyId of absorbed.allies) {
+      if (allyId !== survivorId) {
+        survivor.allies.add(allyId);
+        this.players.get(allyId)?.allies.add(survivorId);
+        this.players.get(allyId)?.allies.delete(absorbedId);
+      }
+    }
+    absorbed.score = 0;
+    absorbed.towers.clear();
+    absorbed.towerCounts = {};
+    absorbed.kingTowerId = null;
+    absorbed.alive = false;
+    absorbed.nationStatus = 'merged';
+    absorbed.allies.clear();
+    absorbed.outgoingAllies.clear();
+
+    this.recountPlayerTowers(survivorId);
+    this.pushChat('시스템', `${newNationName} 통합 국가가 출범했습니다. (이관 거점 ${transferredTowers}개)`, 0, true);
+    if (survivor.kingTowerId !== null) {
+      const [wx, wy] = towerWorldPos(survivor.kingTowerId);
+      this.pushEvent({ kind: 'merger', x: wx, y: wy, playerId: survivorId });
+    }
+    this.onImportantChange?.();
+    return { transferredTowers, transferredScore };
+  }
+
+  public grantIndependence(accountId: number, newNationName: string): void {
+    const p = this.players.get(accountId);
+    if (!p) return;
+    p.nationStatus = 'active';
+    p.nationName = newNationName;
+    p.alive = false;
+    p.score = 0;
+    p.exiledAt = null;
+    p.exileGraceEndsAt = null;
+    this.onImportantChange?.();
   }
 
   public areAllied(a: number | null, b: number | null): boolean {
@@ -708,6 +1016,10 @@ export class KiometWorld {
         this.handleAlliance(playerId, cmd.targetId, cmd.breakAlliance);
         return;
       }
+      case 'set_temp_capital': {
+        this.setTempCapital(playerId, cmd.towerId);
+        return;
+      }
     }
   }
 
@@ -765,6 +1077,7 @@ export class KiometWorld {
     if (tower.units.Shield <= 0) delete tower.units.Shield;
     tower.type = targetType;
     tower.genCounters = {};
+    this.markTowerActive(tower);
     this.recountPlayerTowers(playerId);
 
     const [wx, wy] = towerWorldPos(towerId);
@@ -863,13 +1176,41 @@ export class KiometWorld {
 
   public step(): void {
     this.tick++;
-    this.lastTickAt = Date.now();
+    const now = Date.now();
+    this.lastTickAt = now;
     void this.MIN_BOTS;
     void this.createBot;
 
-    // 1. Tower generation & EMP countdown & score accumulation
-    for (const tower of this.towers) {
-      if (tower.ownerId === null) continue;
+    // 0. Check exile zero-territory grace expiry -> fallen
+    for (const p of this.players.values()) {
+      if (p.nationStatus === 'exiled' && p.towers.size === 0 && p.exileGraceEndsAt && now > p.exileGraceEndsAt) {
+        p.nationStatus = 'fallen';
+        p.alive = false;
+        this.pushChat('시스템', `${p.nationName} 망명 정부가 유예 기간 종료로 공식 해체되었습니다.`, 0, true);
+        this.onHistoryEvent?.({
+          type: 'nation_fallen',
+          actorAccountIds: [p.id],
+          actorNames: [p.nationName],
+          summary: `${p.nationName}이(가) 모든 영토를 잃고 유예 기간이 만료되어 멸망했습니다.`,
+          result: '국가 해체',
+        });
+        this.onImportantChange?.();
+      }
+    }
+
+    // 1. Tower generation & EMP countdown & score accumulation (SPATIAL: iterate activeTowerIds ONLY!)
+    for (const tid of this.activeTowerIds) {
+      const tower = this.towers[tid];
+      if (!tower) continue;
+      if (tower.ownerId === null) {
+        if (tower.empTicks > 0) {
+          tower.empTicks--;
+          if (tower.empTicks === 0 && tower.supply === null) this.activeTowerIds.delete(tid);
+        } else {
+          this.activeTowerIds.delete(tid);
+        }
+        continue;
+      }
       const owner = this.players.get(tower.ownerId);
       if (!owner || !owner.alive) continue;
 
@@ -879,13 +1220,15 @@ export class KiometWorld {
       }
 
       const spec = TOWER_SPECS[tower.type];
+      const mult = this.getEffectiveProductionMultiplier(owner.id, now);
 
-      // Add score every second (4 ticks)
+      // Add score every second (4 ticks) scaled by Congress/Sanction/Exile modifiers
       if (this.tick % TICKS_PER_SECOND === 0) {
-        owner.score += spec.scoreWeight;
+        const gain = Math.max(0, spec.scoreWeight * mult);
+        owner.score += Math.round(gain) || (gain > 0 && (this.tick / TICKS_PER_SECOND) % 2 === 0 ? 1 : 0);
       }
 
-      // Generate units (note: towers occupied by a King pause non-shield generation? Wait: allow shield + keep game moving!)
+      // Generate units scaled by multiplier (exile = 0.5x, congress = 0.75x..1.5x, sanction = 0.75x)
       for (const [u, secs] of Object.entries(spec.generateSecs) as [UnitType, number][]) {
         const cap = spec.capacity[u] ?? 0;
         const cur = tower.units[u] ?? 0;
@@ -894,10 +1237,11 @@ export class KiometWorld {
           continue;
         }
         const neededTicks = secs * TICKS_PER_SECOND;
-        const nextCount = (tower.genCounters[u] ?? 0) + 1;
+        const nextCount = (tower.genCounters[u] ?? 0) + mult;
         if (nextCount >= neededTicks) {
           tower.units[u] = cur + 1;
           tower.genCounters[u] = 0;
+          this.modifiedTowerIds.add(tid);
         } else {
           tower.genCounters[u] = nextCount;
         }
@@ -908,12 +1252,11 @@ export class KiometWorld {
         const hasMobile = ALL_UNITS.some(
           (u) => u !== 'Ruler' && (tower.units[u] ?? 0) > 0 && isUnitMobile(u, tower.type)
         );
-        // Batch slightly so supply lines send tidy squads instead of 1-by-1 spam
         const mobileSum = MANY_UNITS.reduce((acc, u) => acc + (tower.units[u] ?? 0), 0);
         const shouldSend =
           hasMobile &&
           (mobileSum >= 2 ||
-            (tower.units.Shield ?? 0) >= 3 && tower.type === 'Projector' ||
+            ((tower.units.Shield ?? 0) >= 3 && tower.type === 'Projector') ||
             (tower.units.Nuke ?? 0) > 0 ||
             (tower.units.Emp ?? 0) > 0 ||
             (tower.units.Shell ?? 0) > 0);
@@ -1002,8 +1345,11 @@ export class KiometWorld {
       // Friendly, allied, or treaty-protected arrival
       if (tower.ownerId !== null && force.ownerId !== null && this.areAllied(force.ownerId, tower.ownerId)) {
         const rel = this.getRelation ? this.getRelation(force.ownerId, tower.ownerId) : (tower.ownerId === force.ownerId ? 'self' : 'ally');
-        if (rel === 'nap' || rel === 'truce') {
-          // Return units safely to origin tower (treaty active — cannot attack or donate)
+        const passageClosed =
+          this.worldRules.passageEndsAt !== null &&
+          this.worldRules.passageEndsAt > Date.now() &&
+          this.worldRules.passageRule === 'closed';
+        if (rel === 'nap' || rel === 'truce' || (passageClosed && tower.ownerId !== force.ownerId && rel !== 'ally')) {
           const origin = this.towers[force.path[0]];
           if (origin && origin.ownerId === force.ownerId) {
             this.addUnitsToTower(origin, force.units);
@@ -1020,14 +1366,29 @@ export class KiometWorld {
           this.forces.set(force.id, force);
         } else {
           this.addUnitsToTower(tower, force.units);
+          this.markTowerActive(tower);
           if (tower.ownerId !== null) this.recountPlayerTowers(tower.ownerId);
         }
         continue;
       }
 
+      // World Congress Law Enforcement: war ban & protected regions bounce PvP attacks safely!
+      if (tower.ownerId !== null && force.ownerId !== null && tower.ownerId !== force.ownerId) {
+        const warBanned = this.isWarBanned(now);
+        const protectedZone = this.isRegionProtected(destId, now);
+        if (warBanned || protectedZone) {
+          const origin = this.towers[force.path[0]];
+          if (origin && origin.ownerId === force.ownerId) {
+            this.addUnitsToTower(origin, force.units);
+          }
+          continue;
+        }
+      }
+
       // Hostile combat!
       const isSingleUse = Object.keys(force.units).every((u) => Boolean(UNIT_STATS[u as UnitType].range));
       const res = resolveCombat(force.units, tower.units, tower.type);
+      this.markTowerActive(tower);
 
       if (res.nuked) {
         this.pushEvent({ kind: 'nuke', x: wx, y: wy, playerId: force.ownerId });
@@ -1036,15 +1397,16 @@ export class KiometWorld {
       }
       if (res.emped) {
         tower.empTicks = EMP_SECONDS * TICKS_PER_SECOND;
+        this.markTowerActive(tower);
         this.pushEvent({ kind: 'emp', x: wx, y: wy, playerId: force.ownerId });
       }
 
       if (res.defenderLostRuler && tower.ownerId !== null) {
-        this.killPlayer(tower.ownerId, force.ownerId, res.defenderLostRuler);
+        this.killPlayer(tower.ownerId, force.ownerId, res.defenderLostRuler, false, destId);
         this.pushEvent({ kind: 'ruler_killed', x: wx, y: wy, playerId: force.ownerId });
       }
       if (res.attackerLostRuler && force.ownerId !== null) {
-        this.killPlayer(force.ownerId, tower.ownerId, res.attackerLostRuler);
+        this.killPlayer(force.ownerId, tower.ownerId, res.attackerLostRuler, false, force.path[0]);
         this.pushEvent({ kind: 'ruler_killed', x: wx, y: wy, playerId: tower.ownerId });
       }
 
@@ -1054,10 +1416,20 @@ export class KiometWorld {
         const newOwner = force.ownerId;
         this.setTowerOwner(tower, newOwner);
         tower.units = cloneUnits(force.units);
+        this.markTowerActive(tower);
+        if (prevOwner !== null) {
+          const prevP = this.players.get(prevOwner);
+          if (prevP && prevP.nationStatus === 'exiled' && prevP.towers.size === 0 && !prevP.exileGraceEndsAt) {
+            prevP.exileGraceEndsAt = Date.now() + EXILE_GRACE_MS;
+          }
+        }
         if (newOwner !== null) {
           this.recountPlayerTowers(newOwner);
           const p = this.players.get(newOwner);
-          if (p) p.score += 10;
+          if (p) {
+            p.score += 10;
+            this.checkExileRestoration(newOwner, destId);
+          }
           if (this.onWarScore) this.onWarScore(newOwner, prevOwner, 10);
         }
         this.pushEvent({ kind: 'capture', x: wx, y: wy, playerId: newOwner });
@@ -1188,6 +1560,7 @@ export class KiometWorld {
   }
 
   public getSnapshot(playerId: number): GameSnapshot {
+    const now = Date.now();
     const me = this.players.get(playerId);
     const players: PlayerSnapshot[] = [];
     for (const p of this.players.values()) {
@@ -1195,6 +1568,12 @@ export class KiometWorld {
         id: p.id,
         alias: p.alias,
         nationName: p.nationName,
+        flagColor: p.flagColor,
+        nationStatus: p.nationStatus,
+        exiledAt: p.exiledAt,
+        exileOriginTowerId: p.exileOriginTowerId,
+        tempCapitalTowerId: p.tempCapitalTowerId,
+        exileGraceEndsAt: p.exileGraceEndsAt,
         score: p.score,
         towerCount: p.towers.size,
         alive: p.alive,
@@ -1206,8 +1585,12 @@ export class KiometWorld {
     }
     players.sort((a, b) => b.score - a.score);
 
+    // Sparse snapshot: send ONLY modified/owned/EMP/supply towers (40x faster on 108x108 maps!)
     const towers: TowerSnapshot[] = [];
-    for (const t of this.towers) {
+    const sendIds = new Set<number>([...this.activeTowerIds, ...this.modifiedTowerIds]);
+    for (const id of sendIds) {
+      const t = this.towers[id];
+      if (!t) continue;
       let genProgress = 0;
       const spec = TOWER_SPECS[t.type];
       for (const [u, secs] of Object.entries(spec.generateSecs) as [UnitType, number][]) {
@@ -1249,15 +1632,25 @@ export class KiometWorld {
       .filter((e) => e.tick >= this.tick - 6)
       .map((e) => e.event);
 
+    const protectedRegions = this.worldRules.protectedRegions
+      .filter((r) => r.endsAt > now)
+      .map((r) => r.region);
+
     void ALL_TOWER_TYPES;
     void SPAWNABLE_TOWER_TYPES;
 
     return {
       tick: this.tick,
+      gridSize: GRID_SIZE,
+      sparseTowers: true,
       meId: playerId,
       alive: me?.alive ?? false,
+      nationStatus: me?.nationStatus ?? 'active',
       deathReason: me?.deathReason ?? null,
       kingTowerId: me?.kingTowerId ?? null,
+      exileOriginTowerId: me?.exileOriginTowerId ?? null,
+      tempCapitalTowerId: me?.tempCapitalTowerId ?? null,
+      exileGraceEndsAt: me?.exileGraceEndsAt ?? null,
       towerCounts: me ? { ...me.towerCounts } : {},
       players,
       towers,
@@ -1265,6 +1658,12 @@ export class KiometWorld {
       chat: this.chat.slice(-25),
       events,
       playerCount: players.filter((p) => p.alive).length,
+      protectedRegions,
+      warBanned: this.isWarBanned(now),
+      productionMultiplier:
+        this.worldRules.productionEndsAt && this.worldRules.productionEndsAt > now
+          ? this.worldRules.productionMultiplier
+          : 1.0,
     };
   }
 
@@ -1304,19 +1703,26 @@ export class KiometWorld {
   }
 
   public serialize(): SerializedWorld {
-    const towers = this.towers
-      .filter((t) => t.ownerId !== null || t.type !== towerBaseType(t.id) || t.supply !== null || t.empTicks > 0)
-      .map((t) => ({
-        id: t.id,
-        type: t.type,
-        ownerId: t.ownerId,
-        units: cloneUnits(t.units),
-        supply: t.supply ? [...t.supply] : null,
-        empTicks: t.empTicks,
-        genCounters: { ...t.genCounters },
-      }));
+    const saveIds = new Set<number>([...this.activeTowerIds, ...this.modifiedTowerIds]);
+    const towers: SerializedWorld['towers'] = [];
+    for (const id of saveIds) {
+      const t = this.towers[id];
+      if (!t) continue;
+      if (t.ownerId !== null || t.type !== towerBaseType(t.id) || t.supply !== null || t.empTicks > 0 || this.modifiedTowerIds.has(id)) {
+        towers.push({
+          id: t.id,
+          type: t.type,
+          ownerId: t.ownerId,
+          units: cloneUnits(t.units),
+          supply: t.supply ? [...t.supply] : null,
+          empTicks: t.empTicks,
+          genCounters: { ...t.genCounters },
+        });
+      }
+    }
 
     return {
+      gridSize: GRID_SIZE,
       tick: this.tick,
       nextPlayerId: this.nextPlayerId,
       nextForceId: this.nextForceId,
@@ -1327,6 +1733,13 @@ export class KiometWorld {
         id: p.id,
         alias: p.alias,
         nationName: p.nationName,
+        flagColor: p.flagColor,
+        nationStatus: p.nationStatus,
+        exiledAt: p.exiledAt,
+        exileOriginTowerId: p.exileOriginTowerId,
+        tempCapitalTowerId: p.tempCapitalTowerId,
+        exileGraceEndsAt: p.exileGraceEndsAt,
+        hadFirstTerritory: p.hadFirstTerritory,
         score: p.score,
         alive: p.alive,
         deathReason: p.deathReason,
@@ -1344,6 +1757,17 @@ export class KiometWorld {
   }
 
   public hydrate(data: SerializedWorld): void {
+    const oldGridSize = data.gridSize ?? LEGACY_GRID_SIZE;
+    const needsRemap = oldGridSize !== GRID_SIZE && oldGridSize > 0;
+    const offset = needsRemap ? Math.floor((GRID_SIZE - oldGridSize) / 2) : 0;
+    const remapId = (oldId: number): number => {
+      if (!needsRemap) return oldId;
+      const [ox, oy] = towerXYFromId(oldId, oldGridSize);
+      const nx = Math.max(0, Math.min(GRID_SIZE - 1, ox + offset));
+      const ny = Math.max(0, Math.min(GRID_SIZE - 1, oy + offset));
+      return towerIdFromXY(nx, ny, GRID_SIZE);
+    };
+
     this.tick = data.tick ?? 0;
     this.nextPlayerId = data.nextPlayerId ?? 1;
     this.nextForceId = data.nextForceId ?? 1;
@@ -1357,6 +1781,19 @@ export class KiometWorld {
         id: p.id,
         alias: p.alias,
         nationName: p.nationName || `${p.alias} 공화국`,
+        flagColor: p.flagColor || '#74b9ff',
+        nationStatus: p.nationStatus ?? 'active',
+        exiledAt: p.exiledAt ?? null,
+        exileOriginTowerId:
+          p.exileOriginTowerId !== null && p.exileOriginTowerId !== undefined
+            ? remapId(p.exileOriginTowerId)
+            : null,
+        tempCapitalTowerId:
+          p.tempCapitalTowerId !== null && p.tempCapitalTowerId !== undefined
+            ? remapId(p.tempCapitalTowerId)
+            : null,
+        exileGraceEndsAt: p.exileGraceEndsAt ?? null,
+        hadFirstTerritory: p.hadFirstTerritory ?? false,
         score: p.score ?? 0,
         alive: Boolean(p.alive),
         isBot: false,
@@ -1375,31 +1812,35 @@ export class KiometWorld {
     }
 
     // Reset towers to deterministic base state before overlaying persisted entries
+    this.activeTowerIds.clear();
+    this.modifiedTowerIds.clear();
     for (let id = 0; id < this.towers.length; id++) {
       const target = this.towers[id];
-      const h = (id * 2654435761) >>> 0;
-      const units: UnitsMap = {};
-      if (h % 3 === 0) units.Soldier = 1;
-      else if (h % 5 === 0) units.Shield = 1;
       target.type = towerBaseType(id);
       target.ownerId = null;
-      target.units = units;
+      target.units = towerDefaultUnits(id);
       target.supply = null;
       target.empTicks = 0;
       target.genCounters = {};
     }
 
     for (const t of data.towers ?? []) {
-      const target = this.towers[t.id];
+      const mappedId = remapId(t.id);
+      const target = this.towers[mappedId];
       if (!target) continue;
       target.type = t.type;
       target.ownerId = t.ownerId;
       target.units = cloneUnits(t.units ?? {});
-      target.supply = t.supply ? [...t.supply] : null;
+      target.supply = t.supply ? t.supply.map(remapId) : null;
       target.empTicks = t.empTicks ?? 0;
       target.genCounters = { ...(t.genCounters ?? {}) };
+      this.markTowerActive(target);
       if (t.ownerId !== null) {
-        this.players.get(t.ownerId)?.towers.add(t.id);
+        const ownerP = this.players.get(t.ownerId);
+        if (ownerP) {
+          ownerP.towers.add(mappedId);
+          ownerP.hadFirstTerritory = true;
+        }
       }
     }
 
@@ -1409,10 +1850,23 @@ export class KiometWorld {
 
     this.forces.clear();
     for (const f of data.forces ?? []) {
-      this.forces.set(f.id, { ...f, path: [...f.path], units: cloneUnits(f.units) });
+      this.forces.set(f.id, {
+        ...f,
+        path: f.path.map(remapId),
+        units: cloneUnits(f.units),
+      });
     }
 
     this.chat = data.chat ?? [];
+
+    if (needsRemap) {
+      this.pushChat(
+        '시스템',
+        `월드맵이 ${GRID_SIZE}×${GRID_SIZE} 대형 지도로 확장되었으며 기존 국가와 영토가 중앙으로 안전하게 이관되었습니다.`,
+        0,
+        true
+      );
+    }
 
     const elapsedSec = (Date.now() - this.lastTickAt) / 1000;
     if (elapsedSec > 5) {

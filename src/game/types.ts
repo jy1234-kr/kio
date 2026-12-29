@@ -9,9 +9,10 @@ export const MAX_PATH_ROADS = 16;
 export const EMP_SECONDS = 60;
 export const INFINITE_DAMAGE = 31;
 
-// Playable grid size (compact enough for fast WebSocket broadcasts and lively action,
-// large enough for 12+ bots + multiple human players).
-export const GRID_SIZE = 44;
+// Playable grid size: 108x108 = 11,664 towers (6.02x larger than legacy 44x44 map).
+// 540x540 world units provides vast space for dispersed nations and long campaigns.
+export const GRID_SIZE = 108;
+export const LEGACY_GRID_SIZE = 44;
 
 export type Field = 'Surface' | 'Air';
 export type Speed = 'Immobile' | 'Slow' | 'Normal' | 'Fast';
@@ -636,26 +637,33 @@ function hash2(x: number, y: number): number {
   return (h ^ (h >>> 16)) >>> 0;
 }
 
-export function towerIdFromXY(x: number, y: number): number {
-  return y * GRID_SIZE + x;
+export function towerIdFromXY(x: number, y: number, gridSize = GRID_SIZE): number {
+  return y * gridSize + x;
 }
 
-export function towerXYFromId(id: number): [number, number] {
-  return [id % GRID_SIZE, Math.floor(id / GRID_SIZE)];
+export function towerXYFromId(id: number, gridSize = GRID_SIZE): [number, number] {
+  return [id % gridSize, Math.floor(id / gridSize)];
 }
 
-export function towerWorldPos(id: number): [number, number] {
-  const [x, y] = towerXYFromId(id);
+export function towerWorldPos(id: number, gridSize = GRID_SIZE): [number, number] {
+  const [x, y] = towerXYFromId(id, gridSize);
   const h = hash2(x, y);
   const ox = 1 + (h & 0xff) % 3;
   const oy = 1 + ((h >>> 8) & 0xff) % 3;
   return [x * TOWER_CONVERSION + ox + 0.5, y * TOWER_CONVERSION + oy + 0.5];
 }
 
-export function towerBaseType(id: number): TowerType {
-  const [x, y] = towerXYFromId(id);
+export function towerBaseType(id: number, gridSize = GRID_SIZE): TowerType {
+  const [x, y] = towerXYFromId(id, gridSize);
   const h = hash2(x + 17, y + 31);
   return BASE_TOWER_TYPES[h % BASE_TOWER_TYPES.length];
+}
+
+export function towerDefaultUnits(id: number): UnitsMap {
+  const h = (id * 2654435761) >>> 0;
+  if (h % 3 === 0) return { Soldier: 1 };
+  if (h % 5 === 0) return { Shield: 1 };
+  return {};
 }
 
 export function towerDistance(idA: number, idB: number): number {
@@ -667,6 +675,50 @@ export function towerDistance(idA: number, idB: number): number {
 export function progressRequired(idA: number, idB: number): number {
   const dist = towerDistance(idA, idB);
   return Math.max(1, Math.min(255, Math.round((dist * 180) / MAX_ROAD_LENGTH / 2)));
+}
+
+export type MapRegion = 'NW' | 'NE' | 'SW' | 'SE' | 'CENTER';
+
+export const MAP_REGION_LABELS: Record<MapRegion, string> = {
+  NW: '북서부 권역',
+  NE: '북동부 권역',
+  SW: '남서부 권역',
+  SE: '남동부 권역',
+  CENTER: '중앙 대륙',
+};
+
+export function getTowerRegion(id: number): MapRegion {
+  const [x, y] = towerXYFromId(id);
+  const half = GRID_SIZE / 2;
+  const margin = GRID_SIZE * 0.16;
+  if (Math.abs(x - half) <= margin && Math.abs(y - half) <= margin) return 'CENTER';
+  if (x < half && y < half) return 'NW';
+  if (x >= half && y < half) return 'NE';
+  if (x < half && y >= half) return 'SW';
+  return 'SE';
+}
+
+export function getRegionBounds(region: MapRegion): { x1: number; y1: number; x2: number; y2: number } {
+  const half = (GRID_SIZE * TOWER_CONVERSION) / 2;
+  const total = GRID_SIZE * TOWER_CONVERSION;
+  const margin = GRID_SIZE * 0.16 * TOWER_CONVERSION;
+  switch (region) {
+    case 'CENTER':
+      return { x1: half - margin, y1: half - margin, x2: half + margin, y2: half + margin };
+    case 'NW':
+      return { x1: 0, y1: 0, x2: half, y2: half };
+    case 'NE':
+      return { x1: half, y1: 0, x2: total, y2: half };
+    case 'SW':
+      return { x1: 0, y1: half, x2: half, y2: total };
+    case 'SE':
+      return { x1: half, y1: half, x2: total, y2: total };
+  }
+}
+
+export function formatTowerCoord(id: number): string {
+  const [x, y] = towerXYFromId(id);
+  return `(${x}, ${y})`;
 }
 
 export function getTowerNeighbors(id: number): number[] {
@@ -737,10 +789,29 @@ export interface ForceSnapshot {
   speed: Speed;
 }
 
+export type NationStatus = 'active' | 'exiled' | 'fallen' | 'merged';
+
+export interface ActiveWorldRules {
+  warBannedUntil: number | null;
+  productionMultiplier: number; // e.g. 0.75, 1.0, 1.25, 1.5
+  productionEndsAt: number | null;
+  protectedRegions: { region: MapRegion; endsAt: number }[];
+  passageRule: 'normal' | 'open' | 'closed';
+  passageEndsAt: number | null;
+  sanctionedAccountIds: { accountId: number; endsAt: number }[];
+  worldGoal: { title: string; targetScore: number; currentScore?: number; startedAt: number; endsAt: number; completed?: boolean } | null;
+}
+
 export interface PlayerSnapshot {
   id: number;
   alias: string;
   nationName?: string;
+  flagColor?: string;
+  nationStatus?: NationStatus;
+  exiledAt?: number | null;
+  exileOriginTowerId?: number | null;
+  tempCapitalTowerId?: number | null;
+  exileGraceEndsAt?: number | null;
   score: number;
   towerCount: number;
   alive: boolean;
@@ -769,7 +840,11 @@ export type GameEventKind =
   | 'upgrade'
   | 'ruler_killed'
   | 'alliance'
-  | 'war';
+  | 'war'
+  | 'exile'
+  | 'exile_restored'
+  | 'merger'
+  | 'congress';
 
 export interface GameEvent {
   id: number;
@@ -787,10 +862,16 @@ export interface DeathReason {
 
 export interface GameSnapshot {
   tick: number;
+  gridSize: number;
+  sparseTowers?: boolean;
   meId: number;
   alive: boolean;
+  nationStatus?: NationStatus;
   deathReason: DeathReason | null;
   kingTowerId: number | null;
+  exileOriginTowerId?: number | null;
+  tempCapitalTowerId?: number | null;
+  exileGraceEndsAt?: number | null;
   towerCounts: Partial<Record<TowerType, number>>;
   players: PlayerSnapshot[];
   towers: TowerSnapshot[];
@@ -798,6 +879,9 @@ export interface GameSnapshot {
   chat: ChatMessage[];
   events: GameEvent[];
   playerCount: number;
+  protectedRegions?: MapRegion[];
+  warBanned?: boolean;
+  productionMultiplier?: number;
 }
 
 export type ClientCommand =
@@ -807,4 +891,5 @@ export type ClientCommand =
   | { type: 'clear_all_supplies' }
   | { type: 'upgrade'; towerId: number; towerType: TowerType }
   | { type: 'alliance'; targetId: number; breakAlliance: boolean }
-  | { type: 'chat'; text: string };
+  | { type: 'chat'; text: string }
+  | { type: 'set_temp_capital'; towerId: number };

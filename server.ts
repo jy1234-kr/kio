@@ -7,7 +7,7 @@ import { KiometWorld, SerializedWorld } from './src/game/simulation';
 import { SerializedSocialStore, SocialStore } from './src/game/socialStore';
 import { AccountStatus, RtcSignalPayload, SocialAction } from './src/game/socialTypes';
 import { LocalFileStorage } from './src/game/storage';
-import { ClientCommand, TICK_MS } from './src/game/types';
+import { ClientCommand, GRID_SIZE, TICK_MS } from './src/game/types';
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -65,6 +65,34 @@ async function start() {
   if (persisted?.world) {
     world.hydrate(persisted.world as SerializedWorld);
   }
+
+  const syncWorldMeta = () => {
+    world.worldRules = social.worldRules;
+    for (const a of social.accounts.values()) {
+      world.ensureAccountPlayer(a.id, a.alias, a.nationName, a.flagColor);
+      world.setPlayerOnline(a.id, clientsByAccount.has(a.id));
+    }
+  };
+
+  // Wire permanent World History & Exile status hooks from KiometWorld -> SocialStore
+  world.onHistoryEvent = (ev) => {
+    const key =
+      ev.type === 'first_territory' || ev.type === 'exile_started' || ev.type === 'exile_restored'
+        ? `${ev.type}:${ev.actorAccountIds.join(',')}`
+        : undefined;
+    social.recordHistory(ev, key);
+    if (ev.type === 'exile_started' && ev.actorAccountIds[0]) {
+      social.syncNationStatus(ev.actorAccountIds[0], 'exiled');
+      broadcastSocial();
+    } else if (ev.type === 'exile_restored' && ev.actorAccountIds[0]) {
+      social.syncNationStatus(ev.actorAccountIds[0], 'active');
+      broadcastSocial();
+    } else if (ev.type === 'nation_fallen' && ev.actorAccountIds[0]) {
+      social.syncNationStatus(ev.actorAccountIds[0], 'fallen');
+      broadcastSocial();
+    }
+    markDirty(true);
+  };
 
   let dirty = false;
   let lastSaveAt = Date.now();
@@ -142,7 +170,12 @@ async function start() {
       res.status(403).json({ error: result.error });
       return;
     }
-    world.ensureAccountPlayer(result.account.id, result.account.alias, result.account.nationName);
+    world.ensureAccountPlayer(
+      result.account.id,
+      result.account.alias,
+      result.account.nationName,
+      result.account.flagColor
+    );
     setSessionCookie(res, result.sessionToken);
     markDirty(true);
     broadcastSocial();
@@ -262,9 +295,12 @@ async function start() {
     res.json({
       ok: true,
       mode: 'human-only-p2p-minimal-server',
+      gridSize: GRID_SIZE,
       tick: world.tick,
       accounts: social.accounts.size,
       online: clientsByAccount.size,
+      historyCount: social.history.length,
+      congressActive: Boolean(social.congressSession?.active),
       quota: social.quota,
       bootstrapInviteAvailable: Boolean(bootstrapRawToken && social.accounts.size === 0),
     });
@@ -309,6 +345,20 @@ async function start() {
     }
   };
 
+  const broadcastForceSync = () => {
+    const serialized = world.serialize();
+    for (const [ws] of clients) {
+      sendJson(ws, {
+        type: 'force_sync',
+        serializedWorld: serialized,
+        worldRules: social.worldRules,
+      });
+    }
+  };
+
+  // Initial authoritative sync after hydrating
+  syncWorldMeta();
+
   // Strict server-side WebSocket upgrade verification (unapproved users get HTTP 403!)
   server.on('upgrade', async (req, socket, head) => {
     if (req.url !== '/ws') {
@@ -343,7 +393,7 @@ async function start() {
     clients.set(ws, accountId);
     clientsByAccount.set(accountId, ws);
     social.setOnline(accountId, true);
-    world.ensureAccountPlayer(accountId, acc.alias, acc.nationName);
+    world.ensureAccountPlayer(accountId, acc.alias, acc.nationName, acc.flagColor);
     world.setPlayerOnline(accountId, true);
 
     const onlinePeers = getOnlinePeerIds();
@@ -388,24 +438,51 @@ async function start() {
           return;
         }
 
-        // 2. Authoritative Social / Diplomacy / War actions
+        // 2. Authoritative Social / Diplomacy / War / Merger / Exile / Congress actions
         if (msg.type === 'social_action' && msg.action) {
           const res = social.handleSocialAction(accountId, msg.action);
           if (!res.ok) {
             sendJson(ws, { type: 'error', error: res.error });
             return;
           }
-          // Sync profile alias/nation change into world immediately
-          const updated = social.accounts.get(accountId);
-          if (updated) {
-            world.ensureAccountPlayer(accountId, updated.alias, updated.nationName);
+          // Execute atomic server-side world mutations if required
+          if (res.executeMerger) {
+            const m = res.executeMerger;
+            const absorbedId = m.proposerId === m.leaderId ? m.targetId : m.proposerId;
+            const { transferredTowers, transferredScore } = world.mergePlayers(
+              m.leaderId,
+              absorbedId,
+              m.proposedName,
+              m.proposedFlagColor
+            );
+            social.finalizeMerger(m, transferredTowers, transferredScore);
           }
+          if (res.executeIndependence) {
+            world.grantIndependence(res.executeIndependence.accountId, res.executeIndependence.newNationName);
+          }
+          if (res.executeTempCapital) {
+            const capRes = world.setTempCapital(
+              res.executeTempCapital.accountId,
+              res.executeTempCapital.towerId
+            );
+            if (!capRes.ok) {
+              sendJson(ws, { type: 'error', error: capRes.error });
+              return;
+            }
+          }
+          // Sync authoritative profile/flag/worldRules into world immediately
+          syncWorldMeta();
           if (res.systemMessage) {
             world.pushChat('외교', res.systemMessage, 0, true);
-            broadcastWorld(false);
           }
           markDirty(true);
           broadcastSocial();
+          if (res.forceWorldBroadcast) {
+            broadcastForceSync();
+            broadcastWorld(false);
+          } else if (res.systemMessage) {
+            broadcastWorld(false);
+          }
           return;
         }
 
@@ -414,11 +491,8 @@ async function start() {
           const hostId = getOnlinePeerIds()[0];
           if (accountId === hostId) {
             world.hydrate(msg.world);
-            // Re-apply authoritative social metadata & live presence after hydrate
-            for (const a of social.accounts.values()) {
-              world.ensureAccountPlayer(a.id, a.alias, a.nationName);
-              world.setPlayerOnline(a.id, clientsByAccount.has(a.id));
-            }
+            // Re-apply authoritative social metadata, Congress rules & live presence after hydrate
+            syncWorldMeta();
             lastHostCheckpointAt = Date.now();
             markDirty(false);
             if (Date.now() - lastSaveAt > 25_000) {
@@ -479,6 +553,25 @@ async function start() {
       void saveNow(false);
     }
   }, TICK_MS);
+
+  // Authoritative World Congress timer (ticks every 10s, even if 0 players are online)
+  setInterval(() => {
+    let totalScore = 0;
+    for (const p of world.players.values()) {
+      totalScore += p.score;
+    }
+    const { changed, systemMessages } = social.tickCongress(Date.now(), totalScore);
+    if (changed) {
+      world.worldRules = social.worldRules;
+      for (const m of systemMessages) {
+        world.pushChat('의회', m, 0, true);
+      }
+      markDirty(true);
+      broadcastSocial();
+      broadcastForceSync();
+      broadcastWorld(false);
+    }
+  }, 10_000);
 
   // Graceful shutdown saves state cleanly
   const shutdown = async () => {

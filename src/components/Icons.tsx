@@ -99,7 +99,13 @@ export type UiIconName =
   | 'lock'
   | 'unlock'
   | 'supply'
-  | 'info';
+  | 'info'
+  | 'globe'
+  | 'scale'
+  | 'merge'
+  | 'history'
+  | 'exile'
+  | 'map';
 
 export const UiIcon: React.FC<{
   name: UiIconName;
@@ -318,6 +324,60 @@ export const UiIcon: React.FC<{
           <circle cx="12" cy="12" r="9" />
           <path d="M12 11v5" />
           <path d="M12 8h.01" />
+        </svg>
+      );
+    case 'globe':
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18" />
+          <path d="M12 3a14 14 0 0 1 0 18" />
+          <path d="M12 3a14 14 0 0 0 0 18" />
+        </svg>
+      );
+    case 'scale':
+      return (
+        <svg {...props}>
+          <path d="M12 3v18" />
+          <path d="M5 7h14" />
+          <path d="M5 7l-2.5 6a3 3 0 0 0 5 0L5 7z" />
+          <path d="M19 7l-2.5 6a3 3 0 0 0 5 0L19 7z" />
+          <path d="M8 21h8" />
+        </svg>
+      );
+    case 'merge':
+      return (
+        <svg {...props}>
+          <circle cx="6" cy="6" r="2.5" />
+          <circle cx="18" cy="6" r="2.5" />
+          <circle cx="12" cy="18" r="2.5" />
+          <path d="M7.5 8l4.5 7.5" />
+          <path d="M16.5 8L12 15.5" />
+        </svg>
+      );
+    case 'history':
+      return (
+        <svg {...props}>
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+          <path d="M3 3v5h5" />
+          <path d="M12 7v5l3 2" />
+        </svg>
+      );
+    case 'exile':
+      return (
+        <svg {...props}>
+          <path d="M4 20V5" />
+          <path d="M4 5l11 2-2 4 2 4-11-2" />
+          <path d="M17 17l4 4" />
+          <path d="M21 17l-4 4" />
+        </svg>
+      );
+    case 'map':
+      return (
+        <svg {...props}>
+          <path d="M3 6l6-3 6 3 6-3v15l-6 3-6-3-6 3V6z" />
+          <path d="M9 3v15" />
+          <path d="M15 6v15" />
         </svg>
       );
   }
