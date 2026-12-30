@@ -11,7 +11,8 @@ void main() {
 }
 `;
 
-// Ported directly from SoftbearStudios/kiomet client/src/shaders/background.frag
+// Faithful port & fix of SoftbearStudios/kiomet client/src/shaders/background.frag
+// Preserves original Voronoi territory cells, per-nation double borders, and inward neon glow.
 const FRAG_SRC = `
 precision highp float;
 
@@ -50,13 +51,12 @@ float quantize(float v, float steps, float border) {
   return mix(a, b, c) * (1.0 / steps);
 }
 
-vec3 shieldColor(vec3 color, float id, float f) {
-  bool is_some = id > (0.5 / 255.0);
+vec3 teamBaseColor(float id) {
   bool is_self = id < (1.5 / 255.0);
   bool is_ally = id < (127.5 / 255.0);
-  vec3 c = (is_self ? vec3(0.45, 0.73, 1.0) : is_ally ? vec3(0.53, 0.27, 0.99) : vec3(0.75, 0.22, 0.17)) * float(is_some);
-  float b = smoothstep(-0.14, 0.02, -f) * float(is_some);
-  return mix(color + c * 0.14, c * 0.85 + 0.15, b);
+  if (is_self) return vec3(0.42, 0.76, 1.0);   // Kiomet sky blue
+  if (is_ally) return vec3(0.62, 0.36, 1.0);   // Kiomet violet ally
+  return vec3(0.92, 0.31, 0.25);               // Kiomet coral red enemy
 }
 
 void main() {
@@ -66,9 +66,9 @@ void main() {
   vec2 vCell = worldPos / uCellSize;
 
   float uDerivative = 1.0 / (uZoom * uCellSize);
-  vec3 midnight = vec3(0.173, 0.243, 0.314);
+  vec3 midnight = vec3(0.165, 0.215, 0.275);
   float falloff = smoothstep(-0.2, -0.05, -uDerivative);
-  vec3 color = midnight * 0.8 + quantize(noise(vCell), 5.0, 0.05) * 0.04 * falloff;
+  vec3 baseBg = midnight * 0.88 + quantize(noise(vCell), 5.0, 0.05) * 0.045 * falloff;
 
   vec2 towerID = floor(vCell);
   vec2 cellFract = vCell - towerID;
@@ -79,64 +79,105 @@ void main() {
     float dx = max(0.0, max(-vCell.x, vCell.x - uGridSize));
     float dy = max(0.0, max(-vCell.y, vCell.y - uGridSize));
     float borderFade = exp(-length(vec2(dx, dy)) * 0.25);
-    gl_FragColor = vec4(mix(midnight * 0.56, midnight * 0.78, borderFade), 1.0);
+    gl_FragColor = vec4(mix(midnight * 0.54, midnight * 0.82, borderFade), 1.0);
     return;
   }
 
-  float da[9];
-  float ida[9];
+  vec2 bestSite = vec2(0.5);
+  float bestId = 0.0;
   float num = 0.0;
   float denom = 0.0;
+  float bestD = 999.0;
 
+  // Pass 1: find closest Voronoi site (exact winning nation/cell) and visibility weight
   for (int ix = -1; ix <= 1; ix++) {
     for (int iy = -1; iy <= 1; iy++) {
-      int index = (ix + 1) * 3 + (iy + 1);
       vec2 offset = vec2(float(ix), float(iy));
       vec2 nid = towerID + offset;
       vec2 clamped = clamp(nid, vec2(0.0), vec2(uGridSize - 1.0));
       vec2 uv = (clamped + 0.5) * invGrid;
       vec4 v = texture2D(uTowers, uv);
-      vec2 delta = offset + v.xy - cellFract;
+      vec2 site = offset + v.xy;
+      vec2 delta = site - cellFract;
       float d = dot(delta, delta);
       float inBounds = float(nid.x >= 0.0 && nid.y >= 0.0 && nid.x < uGridSize && nid.y < uGridSize);
+
       float weight = max(1.0 - d, 0.004);
       weight *= weight;
       num += v.w * inBounds * weight;
       denom += weight;
-      da[index] = inBounds > 0.5 ? d : 99.0;
-      ida[index] = inBounds > 0.5 ? v.z : 0.0;
+
+      if (inBounds > 0.5 && d < bestD) {
+        bestD = d;
+        bestSite = site;
+        bestId = v.z;
+      }
     }
   }
 
-  // Exact 25-CAS sorting network from SoftbearStudios/kiomet background.frag
-  float x;
-  #define C(a, b) if (da[a] > da[b]) { x = da[a]; da[a] = da[b]; da[b] = x; x = ida[a]; ida[a] = ida[b]; ida[b] = x; }
-  C(0,1) C(3,4) C(6,7)
-  C(1,2) C(4,5) C(7,8)
-  C(0,1) C(3,4) C(6,7) C(2,5)
-  C(0,3) C(1,4) C(5,8)
-  C(3,6) C(4,7) C(2,5)
-  C(0,3) C(1,4) C(5,7) C(2,6)
-  C(1,3) C(4,6)
-  C(2,4) C(5,6)
-  C(2,3)
-
-  float visibility = num / max(denom, 0.0001);
-  float e = 0.0;
-  float f = 1.0;
-  float sqrt0 = sqrt(da[0]);
-  // 5 closest to support equidistant pentagon borders
-  for (int i = 1; i < 5; i++) {
-    e = (1.0 - e) * float(abs(ida[0] - ida[i]) > (0.5 / 255.0));
-    float v = mix(1.0, sqrt(da[i]) - sqrt0, e);
-    f = min(v, f);
+  // Pass 2: exact Euclidean distance to closest Voronoi polygon bisector (zero skipped edges, 100% WebGL1 safe)
+  float minBorderDist = 2.0;
+  float minAnyDist = 2.0;
+  for (int ix = -1; ix <= 1; ix++) {
+    for (int iy = -1; iy <= 1; iy++) {
+      vec2 offset = vec2(float(ix), float(iy));
+      vec2 nid = towerID + offset;
+      vec2 clamped = clamp(nid, vec2(0.0), vec2(uGridSize - 1.0));
+      vec2 uv = (clamped + 0.5) * invGrid;
+      vec4 v = texture2D(uTowers, uv);
+      float inBounds = float(nid.x >= 0.0 && nid.y >= 0.0 && nid.x < uGridSize && nid.y < uGridSize);
+      vec2 site = offset + v.xy;
+      vec2 diffVec = site - bestSite;
+      float len = length(diffVec);
+      if (len < 0.0001) continue;
+      vec2 mid = 0.5 * (bestSite + site);
+      float edgeDist = dot(mid - cellFract, diffVec / len);
+      if (edgeDist >= -0.02) {
+        float clampedEdge = max(edgeDist, 0.0);
+        minAnyDist = min(minAnyDist, clampedEdge);
+        float nidCode = inBounds > 0.5 ? v.z : 0.0;
+        // Separate distinct nations (neutral vs owned, self vs enemy, AND enemy vs enemy!)
+        if (abs(nidCode - bestId) > (0.5 / 255.0)) {
+          minBorderDist = min(minBorderDist, clampedEdge);
+        }
+      }
+    }
   }
 
-  vec3 shield1 = shieldColor(color, ida[0], f);
-  vec3 shield2 = shieldColor(color, ida[1], f);
-  float df = max(uDerivative * 0.35, 0.004);
-  vec3 shield = mix(shield2, shield1, smoothstep(-df, df, f));
-  color = mix(color * 0.8, shield, visibility);
+  float visibility = num / max(denom, 0.0001);
+  vec3 color = baseBg;
+
+  bool isOwned = bestId > (0.5 / 255.0);
+  if (isOwned) {
+    vec3 tc = teamBaseColor(bestId);
+
+    // 1. Interior territory tint (rich translucent fill matching original Kiomet)
+    vec3 interior = mix(baseBg, tc * 0.72 + vec3(0.05), 0.28);
+
+    // 2. Soft inward neon glow fading smoothly from exact outer border inward
+    float glowWidth = max(0.32, uDerivative * 4.5);
+    float innerGlow = pow(clamp(1.0 - minBorderDist / glowWidth, 0.0, 1.0), 2.15);
+
+    // 3. Crisp bright rim stroke right on the Voronoi polygon border
+    float rimWidth = clamp(uDerivative * 1.45, 0.022, 0.09);
+    float rimAA = max(uDerivative * 0.75, 0.008);
+    float rim = 1.0 - smoothstep(rimWidth - rimAA, rimWidth + rimAA, minBorderDist);
+
+    // Subtle interior cell seam lines so tile layout stays readable
+    float cellSeam = (1.0 - smoothstep(0.0, max(uDerivative * 0.9, 0.015), minAnyDist)) * 0.05 * falloff;
+
+    vec3 rimColor = mix(tc, vec3(1.0), 0.26);
+    color = interior + tc * (innerGlow * 0.34) + vec3(cellSeam);
+    color = mix(color, rimColor, rim * 0.94);
+  } else {
+    // Dark neutral cutout pockets with subtle crisp Voronoi seam
+    float neutralSeam = (1.0 - smoothstep(0.0, max(uDerivative * 0.9, 0.016), minAnyDist)) * 0.045 * falloff;
+    float darkPocket = 1.0 - smoothstep(0.0, 0.06, minBorderDist);
+    color = baseBg * (0.9 - 0.14 * darkPocket) + vec3(neutralSeam);
+  }
+
+  // Smooth fog-of-war transition (keeps unexplored regions darker midnight like Kiomet)
+  color = mix(baseBg * 0.72, color, clamp(visibility, 0.0, 1.0));
 
   gl_FragColor = vec4(color, 1.0);
 }

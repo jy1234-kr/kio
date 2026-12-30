@@ -6,7 +6,7 @@
 import { KiometWorld, SerializedWorld } from './src/game/simulation';
 import { SerializedSocialStore, SocialStore } from './src/game/socialStore';
 import { AccountStatus, RtcSignalPayload, SocialAction } from './src/game/socialTypes';
-import { ClientCommand } from './src/game/types';
+import { ClientCommand, TICK_MS } from './src/game/types';
 
 export interface Env {
   KIOMET_DO: DurableObjectNamespace;
@@ -52,6 +52,7 @@ export class KiometDurableObject {
   private readonly world = new KiometWorld();
   private loaded = false;
   private lastSaveAt = 0;
+  private lastTickAt = 0;
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;

@@ -74,13 +74,16 @@ export function getTeamColor(
   return 'Red';
 }
 
-// Matches team encoding in client/src/shaders/background.frag:
-// 0 = neutral, 1 = self (Blue), 64 = ally (Purple), 255 = enemy (Red)
-function teamColorCode(team: TeamColor): number {
+// Encodes BOTH relation team AND distinct nation ownerId into the single B channel:
+// 0 = neutral, 1 = self (Blue), 2..125 = distinct allies (Purple), 128..254 = distinct enemies (Red)
+// Preserves original shader checks (id < 1.5/255 = self, id < 127.5/255 = ally, else enemy)
+// while drawing crisp polygon borders BETWEEN two adjacent enemy or allied nations (as in kiomet.com).
+function nationBorderCode(team: TeamColor, ownerId: number | null): number {
+  if (team === 'Gray' || ownerId === null) return 0;
   if (team === 'Blue') return 1;
-  if (team === 'Purple') return 64;
-  if (team === 'Red') return 255;
-  return 0;
+  const h = Math.abs(ownerId * 2654435761) >>> 0;
+  if (team === 'Purple') return 2 + (h % 124);
+  return 128 + (h % 127);
 }
 
 export class KiometRenderer {
@@ -96,6 +99,7 @@ export class KiometRenderer {
   private bgCtx: CanvasRenderingContext2D;
   private lastBgTick = -1;
   private lastBgMeId = -1;
+  private lastBgRelationKey = '';
   private lastExpandedTick = -1;
 
   constructor() {
@@ -261,9 +265,12 @@ export class KiometRenderer {
     const baseG = 50;
     const baseB = 64;
 
-    const towerOwner = new Array<TeamColor>(GRID_SIZE * GRID_SIZE);
+    const towerOwnerId = new Array<number | null>(GRID_SIZE * GRID_SIZE).fill(null);
+    const towerTeam = new Array<TeamColor>(GRID_SIZE * GRID_SIZE).fill('Gray');
     for (let i = 0; i < allTowers.length; i++) {
-      towerOwner[allTowers[i].id] = getTeamColor(snapshot, allTowers[i].ownerId);
+      const t = allTowers[i];
+      towerOwnerId[t.id] = t.ownerId;
+      towerTeam[t.id] = getTeamColor(snapshot, t.ownerId);
     }
 
     const scale = (GRID_SIZE * TOWER_CONVERSION) / w;
@@ -275,10 +282,13 @@ export class KiometRenderer {
         const gx = Math.floor(wx / TOWER_CONVERSION);
 
         let best1D = 1e9;
-        let best2D = 1e9;
         let best1Id = 0;
+        let best1Owner: number | null = null;
         let best1Team: TeamColor = 'Gray';
+        let best1X = wx;
+        let best1Y = wy;
 
+        const nbrIds: number[] = [];
         for (let dy = -1; dy <= 1; dy++) {
           const ny = gy + dy;
           if (ny < 0 || ny >= GRID_SIZE) continue;
@@ -286,17 +296,34 @@ export class KiometRenderer {
             const nx = gx + dx;
             if (nx < 0 || nx >= GRID_SIZE) continue;
             const id = ny * GRID_SIZE + nx;
+            nbrIds.push(id);
             const [tx, ty] = this.worldPosCache[id];
             const d = (tx - wx) ** 2 + (ty - wy) ** 2;
-            const team = towerOwner[id];
             if (d < best1D) {
-              if (best1Team !== team) best2D = best1D;
               best1D = d;
               best1Id = id;
-              best1Team = team;
-            } else if (team !== best1Team && d < best2D) {
-              best2D = d;
+              best1Owner = towerOwnerId[id];
+              best1Team = towerTeam[id];
+              best1X = tx;
+              best1Y = ty;
             }
+          }
+        }
+
+        let minBorderDist = 999;
+        if (best1Team !== 'Gray') {
+          for (let i = 0; i < nbrIds.length; i++) {
+            const nid = nbrIds[i];
+            if (nid === best1Id || towerOwnerId[nid] === best1Owner) continue;
+            const [nx, ny] = this.worldPosCache[nid];
+            const vx = nx - best1X;
+            const vy = ny - best1Y;
+            const len = Math.hypot(vx, vy);
+            if (len < 0.001) continue;
+            const mx = (best1X + nx) * 0.5;
+            const my = (best1Y + ny) * 0.5;
+            const ed = ((mx - wx) * vx + (my - wy) * vy) / len;
+            if (ed >= 0 && ed < minBorderDist) minBorderDist = ed;
           }
         }
 
@@ -307,23 +334,21 @@ export class KiometRenderer {
         let g = baseG + noise;
         let b = baseB + noise;
 
-        if (best1Team !== 'Gray' && vis > 0.1) {
+        if (best1Team !== 'Gray' && vis > 0.05) {
           const rgb = TEAM_RGB[best1Team];
-          const edgeDist = Math.sqrt(best2D) - Math.sqrt(best1D);
-          const border = edgeDist < 0.7 ? 1 - edgeDist / 0.7 : 0;
-          const fillAmt = 0.16 * vis;
+          const fillAmt = 0.24 * vis;
           r = r * (1 - fillAmt) + rgb[0] * fillAmt;
           g = g * (1 - fillAmt) + rgb[1] * fillAmt;
           b = b * (1 - fillAmt) + rgb[2] * fillAmt;
-          if (border > 0) {
-            const bf = border * 0.78 * vis;
-            r = r * (1 - bf) + (rgb[0] * 0.85 + 38) * bf;
-            g = g * (1 - bf) + (rgb[1] * 0.85 + 38) * bf;
-            b = b * (1 - bf) + (rgb[2] * 0.85 + 38) * bf;
-          }
+          const glow = minBorderDist < 2.2 ? (1 - minBorderDist / 2.2) ** 2 : 0;
+          const rim = minBorderDist < 0.6 ? 1 - minBorderDist / 0.6 : 0;
+          const bf = Math.min(1, (glow * 0.35 + rim * 0.9) * vis);
+          r = r * (1 - bf) + (rgb[0] * 0.85 + 38) * bf;
+          g = g * (1 - bf) + (rgb[1] * 0.85 + 38) * bf;
+          b = b * (1 - bf) + (rgb[2] * 0.85 + 38) * bf;
         }
 
-        const shade = 0.8 + 0.2 * vis;
+        const shade = 0.78 + 0.22 * vis;
         data[idx] = Math.min(255, Math.max(0, Math.round(r * shade)));
         data[idx + 1] = Math.min(255, Math.max(0, Math.round(g * shade)));
         data[idx + 2] = Math.min(255, Math.max(0, Math.round(b * shade)));
@@ -345,19 +370,21 @@ export class KiometRenderer {
     const allTowers = this.expandTowers(snapshot);
     const visibility = this.computeVisibility(snapshot, allTowers);
 
-    if (this.lastBgTick !== snapshot.tick || this.lastBgMeId !== snapshot.meId) {
+    const mePlayer = snapshot.players.find((p) => p.id === snapshot.meId);
+    const relationKey = `${snapshot.alive ? 1 : 0}:${(mePlayer?.allies ?? []).join(',')}`;
+    if (this.lastBgTick !== snapshot.tick || this.lastBgMeId !== snapshot.meId || this.lastBgRelationKey !== relationKey) {
       if (snapshot.sparseTowers) {
         this.teamCodes.fill(0);
         for (let i = 0; i < snapshot.towers.length; i++) {
           const t = snapshot.towers[i];
           if (t.ownerId !== null) {
-            this.teamCodes[t.id] = teamColorCode(getTeamColor(snapshot, t.ownerId));
+            this.teamCodes[t.id] = nationBorderCode(getTeamColor(snapshot, t.ownerId), t.ownerId);
           }
         }
       } else {
         for (let i = 0; i < allTowers.length; i++) {
           const t = allTowers[i];
-          this.teamCodes[t.id] = teamColorCode(getTeamColor(snapshot, t.ownerId));
+          this.teamCodes[t.id] = nationBorderCode(getTeamColor(snapshot, t.ownerId), t.ownerId);
         }
       }
       if (this.bgShader.supported) {
@@ -367,6 +394,7 @@ export class KiometRenderer {
       }
       this.lastBgTick = snapshot.tick;
       this.lastBgMeId = snapshot.meId;
+      this.lastBgRelationKey = relationKey;
     }
 
     // 1. Original GLSL Voronoi territory background (GPU shader at native DPR)
@@ -664,11 +692,71 @@ export class KiometRenderer {
       ctx.restore();
     }
 
+    // 8b. Territory owner name labels (original Kiomet centered translucent labels like guru / STOP / Dope)
+    this.drawTerritoryLabels(ctx, snapshot, visibility, minX, maxX, minY, maxY, cam.zoom);
+
     // 9. World border
     ctx.strokeStyle = 'rgba(255,255,255,0.14)';
     ctx.lineWidth = 0.3;
     ctx.strokeRect(0, 0, worldSize, worldSize);
 
+    ctx.restore();
+  }
+
+  private drawTerritoryLabels(
+    ctx: CanvasRenderingContext2D,
+    snapshot: GameSnapshot,
+    visibility: Float32Array,
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number,
+    zoom: number
+  ): void {
+    const acc = new Map<number, { sx: number; sy: number; count: number; minX: number; maxX: number; minY: number; maxY: number }>();
+    const scanList = snapshot.sparseTowers ? snapshot.towers : this.expandedTowers;
+    for (let i = 0; i < scanList.length; i++) {
+      const t = scanList[i];
+      if (t.ownerId === null || visibility[t.id] <= 0.25) continue;
+      const [wx, wy] = this.worldPosCache[t.id];
+      if (wx < minX - 15 || wx > maxX + 15 || wy < minY - 15 || wy > maxY + 15) continue;
+      let entry = acc.get(t.ownerId);
+      if (!entry) {
+        entry = { sx: 0, sy: 0, count: 0, minX: wx, maxX: wx, minY: wy, maxY: wy };
+        acc.set(t.ownerId, entry);
+      }
+      entry.sx += wx;
+      entry.sy += wy;
+      entry.count++;
+      if (wx < entry.minX) entry.minX = wx;
+      if (wx > entry.maxX) entry.maxX = wx;
+      if (wy < entry.minY) entry.minY = wy;
+      if (wy > entry.maxY) entry.maxY = wy;
+    }
+
+    if (acc.size === 0) return;
+
+    const playerById = new Map(snapshot.players.map((p) => [p.id, p]));
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const [ownerId, info] of acc) {
+      if (info.count < 1) continue;
+      const p = playerById.get(ownerId);
+      if (!p) continue;
+      const label = p.alias || p.nationName;
+      if (!label) continue;
+      const cx = info.sx / info.count;
+      const cy = info.sy / info.count;
+      const span = Math.max(info.maxX - info.minX, info.maxY - info.minY, 8);
+      const fontWorld = Math.max(1.8, Math.min(8.5, Math.max(span * 0.14, 24 / Math.max(zoom, 2))));
+      ctx.font = `600 ${fontWorld}px system-ui, -apple-system, sans-serif`;
+      ctx.lineWidth = fontWorld * 0.12;
+      ctx.strokeStyle = 'rgba(12, 18, 24, 0.32)';
+      ctx.fillStyle = ownerId === snapshot.meId ? 'rgba(235, 246, 255, 0.72)' : 'rgba(255, 255, 255, 0.62)';
+      ctx.strokeText(label, cx, cy);
+      ctx.fillText(label, cx, cy);
+    }
     ctx.restore();
   }
 
