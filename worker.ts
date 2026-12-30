@@ -1,7 +1,5 @@
 // Cloudflare Workers + Single SQLite-backed Durable Object adapter (0 KRW Free Plan compatible!)
-// Uses the exact same pure-TypeScript KiometWorld + SocialStore.
-// Design: P2P WebRTC carries real-time gameplay ticks; DO only handles invite auth,
-// signaling, social/diplomacy authority, and infrequent SQLite checkpoint writes.
+// Server-authoritative simulation driven by client tick heartbeats + Durable Object SQLite persistence.
 
 import { KiometWorld, SerializedWorld } from './src/game/simulation';
 import { SerializedSocialStore, SocialStore } from './src/game/socialStore';
@@ -53,11 +51,39 @@ export class KiometDurableObject {
   private loaded = false;
   private lastSaveAt = 0;
   private lastTickAt = 0;
+  private lastCongressAt = 0;
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
     this.world.getRelation = (a, b) => this.social.getRelationBetweenAccounts(a, b);
     this.world.onWarScore = (a, d, pts) => this.social.recordWarCaptureScore(a, d, pts);
+    this.world.onHistoryEvent = (ev) => {
+      const key =
+        ev.type === 'first_territory' || ev.type === 'exile_started' || ev.type === 'exile_restored'
+          ? `${ev.type}:${ev.actorAccountIds.join(',')}`
+          : undefined;
+      this.social.recordHistory(ev, key);
+      if (ev.type === 'exile_started' && ev.actorAccountIds[0]) {
+        this.social.syncNationStatus(ev.actorAccountIds[0], 'exiled');
+        this.broadcastSocial();
+      } else if (ev.type === 'exile_restored' && ev.actorAccountIds[0]) {
+        this.social.syncNationStatus(ev.actorAccountIds[0], 'active');
+        this.broadcastSocial();
+      } else if (ev.type === 'nation_fallen' && ev.actorAccountIds[0]) {
+        this.social.syncNationStatus(ev.actorAccountIds[0], 'fallen');
+        this.broadcastSocial();
+      }
+      this.persist(true);
+    };
+  }
+
+  private syncWorldMeta(): void {
+    this.world.worldRules = this.social.worldRules;
+    const onlineSet = new Set(this.getOnlinePeerIds());
+    for (const a of this.social.accounts.values()) {
+      this.world.ensureAccountPlayer(a.id, a.alias, a.nationName, a.flagColor);
+      this.world.setPlayerOnline(a.id, onlineSet.has(a.id));
+    }
   }
 
   private async ensureLoaded(): Promise<void> {
@@ -70,6 +96,7 @@ export class KiometDurableObject {
       if (r.key === 'social') this.social.hydrate(JSON.parse(r.value) as SerializedSocialStore);
       if (r.key === 'world') this.world.hydrate(JSON.parse(r.value) as SerializedWorld);
     }
+    this.syncWorldMeta();
     if (this.social.invites.size === 0) {
       await this.social.createInvite(0, '초기 친구 초대 코드', 50, null);
       this.persist(true);
@@ -112,6 +139,15 @@ export class KiometDurableObject {
     }
   }
 
+  private broadcastWorld(): void {
+    for (const peer of this.ctx.getWebSockets()) {
+      const patt = peer.deserializeAttachment() as { accountId?: number } | null;
+      if (patt?.accountId) {
+        peer.send(JSON.stringify({ type: 'world', snapshot: this.world.getSnapshot(patt.accountId) }));
+      }
+    }
+  }
+
   async fetch(request: Request): Promise<Response> {
     await this.ensureLoaded();
     const url = new URL(request.url);
@@ -122,6 +158,7 @@ export class KiometDurableObject {
       return json({
         ok: true,
         runtime: 'cloudflare-durable-object-sqlite',
+        tick: this.world.tick,
         accounts: this.social.accounts.size,
         online: this.getOnlinePeerIds().length,
         quota: this.social.quota,
@@ -150,7 +187,7 @@ export class KiometDurableObject {
         body.pin ? String(body.pin) : undefined
       );
       if ('error' in res) return json({ error: res.error }, 403);
-      this.world.ensureAccountPlayer(res.account.id, res.account.alias, res.account.nationName);
+      this.world.ensureAccountPlayer(res.account.id, res.account.alias, res.account.nationName, res.account.flagColor);
       this.persist(true);
       this.broadcastSocial();
       return json(
@@ -169,6 +206,19 @@ export class KiometDurableObject {
         { authenticated: true, account: this.social.toPublicAccount(res.account) },
         200,
         { 'set-cookie': `${SESSION_COOKIE}=${encodeURIComponent(res.sessionToken)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000` }
+      );
+    }
+
+    if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+      if (currentAcc) {
+        this.social.setOnline(currentAcc.id, false);
+        this.world.setPlayerOnline(currentAcc.id, false);
+        this.persist(true);
+      }
+      return json(
+        { ok: true },
+        200,
+        { 'set-cookie': `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0` }
       );
     }
 
@@ -209,7 +259,7 @@ export class KiometDurableObject {
       this.ctx.acceptWebSocket(server);
       server.serializeAttachment({ accountId: currentAcc.id });
       this.social.setOnline(currentAcc.id, true);
-      this.world.ensureAccountPlayer(currentAcc.id, currentAcc.alias, currentAcc.nationName);
+      this.world.ensureAccountPlayer(currentAcc.id, currentAcc.alias, currentAcc.nationName, currentAcc.flagColor);
       this.world.setPlayerOnline(currentAcc.id, true);
 
       server.send(
@@ -243,6 +293,29 @@ export class KiometDurableObject {
       cmd?: ClientCommand;
     };
 
+    if (msg.type === 'tick') {
+      const now = Date.now();
+      if (now - this.lastTickAt >= TICK_MS * 0.75) {
+        this.lastTickAt = now;
+        this.world.step();
+        if (now - this.lastCongressAt >= 10_000) {
+          this.lastCongressAt = now;
+          let totalScore = 0;
+          for (const p of this.world.players.values()) totalScore += p.score;
+          const { changed, systemMessages } = this.social.tickCongress(now, totalScore);
+          if (changed) {
+            this.world.worldRules = this.social.worldRules;
+            for (const m of systemMessages) this.world.pushChat('의회', m, 0, true);
+            this.persist(true);
+            this.broadcastSocial();
+          }
+        }
+        this.persist(false);
+        this.broadcastWorld();
+      }
+      return;
+    }
+
     if (msg.type === 'rtc_signal' && msg.signal) {
       for (const peer of this.ctx.getWebSockets()) {
         const patt = peer.deserializeAttachment() as { accountId?: number } | null;
@@ -259,9 +332,37 @@ export class KiometDurableObject {
         ws.send(JSON.stringify({ type: 'error', error: res.error }));
         return;
       }
+      if (res.executeMerger) {
+        const m = res.executeMerger;
+        const absorbedId = m.proposerId === m.leaderId ? m.targetId : m.proposerId;
+        const { transferredTowers, transferredScore } = this.world.mergePlayers(
+          m.leaderId,
+          absorbedId,
+          m.proposedName,
+          m.proposedFlagColor
+        );
+        this.social.finalizeMerger(m, transferredTowers, transferredScore);
+      }
+      if (res.executeIndependence) {
+        this.world.grantIndependence(res.executeIndependence.accountId, res.executeIndependence.newNationName);
+      }
+      if (res.executeTempCapital) {
+        const capRes = this.world.setTempCapital(
+          res.executeTempCapital.accountId,
+          res.executeTempCapital.towerId
+        );
+        if (!capRes.ok) {
+          ws.send(JSON.stringify({ type: 'error', error: capRes.error }));
+          return;
+        }
+      }
+      this.syncWorldMeta();
       if (res.systemMessage) this.world.pushChat('외교', res.systemMessage, 0, true);
       this.persist(true);
       this.broadcastSocial();
+      if (res.forceWorldBroadcast || res.systemMessage) {
+        this.broadcastWorld();
+      }
       return;
     }
 
@@ -269,6 +370,7 @@ export class KiometDurableObject {
       const hostId = this.getOnlinePeerIds()[0];
       if (accountId === hostId) {
         this.world.hydrate(msg.world);
+        this.syncWorldMeta();
         this.persist(false);
       }
       return;
@@ -277,12 +379,7 @@ export class KiometDurableObject {
     if (msg.type === 'cmd' && msg.cmd) {
       this.world.handleCommand(accountId, msg.cmd);
       this.persist(false);
-      for (const peer of this.ctx.getWebSockets()) {
-        const patt = peer.deserializeAttachment() as { accountId?: number } | null;
-        if (patt?.accountId) {
-          peer.send(JSON.stringify({ type: 'world', snapshot: this.world.getSnapshot(patt.accountId) }));
-        }
-      }
+      this.broadcastWorld();
     }
   }
 
@@ -290,10 +387,13 @@ export class KiometDurableObject {
     await this.ensureLoaded();
     const att = ws.deserializeAttachment() as { accountId?: number } | null;
     if (att?.accountId) {
-      this.social.setOnline(att.accountId, false);
-      this.world.setPlayerOnline(att.accountId, false);
-      this.persist(true);
-      this.broadcastSocial();
+      const stillConnected = this.getOnlinePeerIds().includes(att.accountId);
+      if (!stillConnected) {
+        this.social.setOnline(att.accountId, false);
+        this.world.setPlayerOnline(att.accountId, false);
+        this.persist(true);
+        this.broadcastSocial();
+      }
     }
   }
 }

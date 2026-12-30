@@ -578,7 +578,7 @@ export const App: React.FC = () => {
           dragPath: dragStateRef.current.mode === 'unit' ? dragStateRef.current.path : [],
           dragCursorWorld: dragStateRef.current.mode === 'unit' ? dragCursorWorldRef.current : null,
           dragIsSupply: dragStateRef.current.isSupply,
-          timeSinceTick: Math.min(0.35, (now - lastSnapTimeRef.current) * 0.001),
+          timeSinceTick: Math.max(0, Math.min(0.35, (performance.now() - lastSnapTimeRef.current) * 0.001)),
           now,
           explosions: explosionsRef.current,
         });

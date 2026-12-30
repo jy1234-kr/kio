@@ -502,18 +502,14 @@ async function start() {
           return;
         }
 
-        // 4. Fallback / Direct game command relay (when P2P DataChannel is blocked by NAT)
+        // 4. Authoritative game command (and client tick heartbeat compat)
+        if (msg.type === 'tick') {
+          return;
+        }
         if (msg.type === 'cmd' && msg.cmd) {
-          const hostId = getOnlinePeerIds()[0];
-          const hostWs = hostId !== undefined ? clientsByAccount.get(hostId) : undefined;
-          // If host is running P2P, forward NAT-blocked peer command to host so there is a single source of truth
-          if (hostId !== undefined && hostId !== accountId && hostWs && p2pClients.has(hostId) && Date.now() - lastHostCheckpointAt < 75_000) {
-            sendJson(hostWs, { type: 'relay_cmd', fromId: accountId, cmd: msg.cmd });
-            return;
-          }
           world.handleCommand(accountId, msg.cmd);
           markDirty(false);
-          broadcastWorld(true);
+          broadcastWorld(false);
           return;
         }
       } catch {
@@ -522,33 +518,27 @@ async function start() {
     });
 
     ws.on('close', () => {
-      if (clientsByAccount.get(accountId) === ws) {
+      const isActiveSocket = clientsByAccount.get(accountId) === ws;
+      if (isActiveSocket) {
         clientsByAccount.delete(accountId);
       }
       clients.delete(ws);
       p2pClients.delete(accountId);
-      // IMPORTANT: Do NOT delete player nation or towers! Only mark offline.
-      social.setOnline(accountId, false);
-      world.setPlayerOnline(accountId, false);
+      // IMPORTANT: Do NOT delete player nation or towers! Only mark offline if no newer socket replaced it.
+      if (!clientsByAccount.has(accountId)) {
+        social.setOnline(accountId, false);
+        world.setPlayerOnline(accountId, false);
+      }
       markDirty(true);
       broadcastSocial();
     });
   });
 
-  // Only tick when ≥1 human player is online and NOT all clients are covered by P2P host
+  // Always run authoritative world ticks when ≥1 player is connected
   setInterval(() => {
     if (clientsByAccount.size === 0) return;
-    const hostId = getOnlinePeerIds()[0];
-    const hostUsingP2P = hostId !== undefined && p2pClients.has(hostId);
-    // When host runs P2P, server only steps/broadcasts if there are non-P2P fallback clients
-    if (hostUsingP2P && p2pClients.size === clientsByAccount.size) {
-      if (dirty && Date.now() - lastSaveAt > 30_000) {
-        void saveNow(false);
-      }
-      return;
-    }
     world.step();
-    broadcastWorld(true);
+    broadcastWorld(false);
     if (dirty && Date.now() - lastSaveAt > 30_000) {
       void saveNow(false);
     }
