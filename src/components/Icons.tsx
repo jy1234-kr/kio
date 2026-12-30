@@ -105,7 +105,8 @@ export type UiIconName =
   | 'merge'
   | 'history'
   | 'exile'
-  | 'map';
+  | 'map'
+  | 'menu';
 
 export const UiIcon: React.FC<{
   name: UiIconName;
@@ -378,6 +379,14 @@ export const UiIcon: React.FC<{
           <path d="M3 6l6-3 6 3 6-3v15l-6 3-6-3-6 3V6z" />
           <path d="M9 3v15" />
           <path d="M15 6v15" />
+        </svg>
+      );
+    case 'menu':
+      return (
+        <svg {...props}>
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <line x1="3" y1="18" x2="21" y2="18" />
         </svg>
       );
   }

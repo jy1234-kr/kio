@@ -981,6 +981,7 @@ export class KiometWorld {
         if (!tower || tower.ownerId !== playerId) return;
         if (!cmd.path || cmd.path.length < 2) {
           tower.supply = null;
+          this.markTowerActive(tower);
           return;
         }
         // Toggle off if identical supply line sent again
@@ -990,10 +991,14 @@ export class KiometWorld {
           tower.supply.every((v, i) => v === cmd.path![i])
         ) {
           tower.supply = null;
+          this.markTowerActive(tower);
           return;
         }
         if (this.validatePath(cmd.path, tower.type)) {
           tower.supply = cmd.path.slice(0, MAX_PATH_ROADS + 1);
+          this.markTowerActive(tower);
+          // Immediately dispatch non-Ruler mobile units so the player gets instant feedback
+          this.dispatchForce(playerId, tower.supply, true);
         }
         return;
       }
@@ -1146,6 +1151,7 @@ export class KiometWorld {
     }
 
     if (totalUnits(units) === 0) return false;
+    this.markTowerActive(source);
 
     // If sending Ruler directly to own tower, check update king tracking later
     const from = path[0];

@@ -8,14 +8,11 @@ import { SocialModalState, SocialModals } from './components/SocialModals';
 import { TowerOverlay } from './components/TowerOverlay';
 import { WorldSystemsModal, WorldTab } from './components/WorldSystemsModal';
 import { audio } from './game/audio';
-import { P2PMesh, P2PMode } from './game/p2p';
 import { Camera, ExplosionEffect, KiometRenderer } from './game/renderer';
-import { KiometWorld, SerializedWorld } from './game/simulation';
 import {
   AuthMeResponse,
   DiplomacyStatus,
   PublicAccount,
-  RtcSignalPayload,
   SocialAction,
   SocialStatePayload,
 } from './game/socialTypes';
@@ -36,6 +33,31 @@ import {
 } from './game/types';
 
 const WORLD_CENTER = (GRID_SIZE * TOWER_CONVERSION) / 2;
+
+// Shortest connected road path helper so fast drags & multi-hop moves snap reliably
+function findRoadPath(
+  renderer: KiometRenderer,
+  fromId: number,
+  toId: number,
+  maxHops = 6
+): number[] | null {
+  if (fromId === toId) return [fromId];
+  const queue: number[][] = [[fromId]];
+  const visited = new Set<number>([fromId]);
+  while (queue.length > 0) {
+    const path = queue.shift()!;
+    if (path.length > maxHops) continue;
+    const last = path[path.length - 1];
+    for (const nbr of renderer.getNeighbors(last)) {
+      if (nbr === toId) return [...path, nbr];
+      if (!visited.has(nbr)) {
+        visited.add(nbr);
+        queue.push([...path, nbr]);
+      }
+    }
+  }
+  return null;
+}
 
 const HINTS = [
   '거점에서 병력을 드래그해 영토를 확장하세요. 거점을 클릭하면 상세 정보와 업그레이드가 열립니다.',
@@ -113,17 +135,10 @@ function enrichSnapshot(raw: GameSnapshot, social: SocialStatePayload | null): G
 export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const meshRef = useRef<P2PMesh | null>(null);
-  const hostWorldRef = useRef<KiometWorld | null>(null);
-  const hostTickTimerRef = useRef<number | null>(null);
-  const lastCheckpointRef = useRef<number>(0);
-  const p2pModeRef = useRef<P2PMode>('relay');
   const socialRef = useRef<SocialStatePayload | null>(null);
   const prevSocialRef = useRef<SocialStatePayload | null>(null);
   const prevMyTowerCountRef = useRef<number | null>(null);
   const lastCombatNoticeAtRef = useRef<number>(0);
-  const onlinePeersRef = useRef<number[]>([]);
-  const accountIdRef = useRef<number | null>(null);
   const noticeIdRef = useRef<number>(1);
 
   const rendererRef = useRef<KiometRenderer | null>(null);
@@ -177,19 +192,22 @@ export const App: React.FC = () => {
   const [musicOn, setMusicOn] = useState(false);
   const [hintIdx] = useState(() => Math.floor(Math.random() * HINTS.length));
   const [connected, setConnected] = useState(false);
-  const [p2pMode, setP2pMode] = useState<P2PMode>('relay');
-  const [peerCount, setPeerCount] = useState(0);
   const [notices, setNotices] = useState<GameNotice[]>([]);
   const [moveKingMode, setMoveKingMode] = useState(false);
-  const [chatOpen, setChatOpen] = useState(true);
-  const [lbOpen, setLbOpen] = useState(true);
+  const [supplyMode, setSupplyMode] = useState(false);
+  const [tipDismissed, setTipDismissed] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showMinimap, setShowMinimap] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1100 : true));
+  const [chatOpen, setChatOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1100 : true));
+  const [lbOpen, setLbOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1100 : true));
 
   const selectedTowerIdRef = useRef<number | null>(null);
   selectedTowerIdRef.current = selectedTowerId;
   const moveKingModeRef = useRef(false);
   moveKingModeRef.current = moveKingMode;
+  const supplyModeRef = useRef(false);
+  supplyModeRef.current = supplyMode;
   socialRef.current = social;
-  p2pModeRef.current = p2pMode;
 
   const dismissNotice = useCallback((id: number) => {
     setNotices((prev) => prev.filter((n) => n.id !== id));
@@ -282,15 +300,8 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
-    meshRef.current?.destroy();
-    meshRef.current = null;
     wsRef.current?.close();
     wsRef.current = null;
-    hostWorldRef.current = null;
-    if (hostTickTimerRef.current !== null) {
-      clearInterval(hostTickTimerRef.current);
-      hostTickTimerRef.current = null;
-    }
     prevSocialRef.current = null;
     prevMyTowerCountRef.current = null;
     setAccount(null);
@@ -298,6 +309,7 @@ export const App: React.FC = () => {
     setSnapshot(null);
     setSocialModal(null);
     setNotices([]);
+    setMenuOpen(false);
     setConnected(false);
     centeredOnSpawnRef.current = false;
   }, []);
@@ -382,17 +394,6 @@ export const App: React.FC = () => {
     [panToTower, pushNotice]
   );
 
-  const sendCheckpoint = useCallback((force = false) => {
-    const ws = wsRef.current;
-    const hw = hostWorldRef.current;
-    const mesh = meshRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || !hw || !mesh?.isHost()) return;
-    const now = Date.now();
-    if (!force && now - lastCheckpointRef.current < 28_000) return;
-    lastCheckpointRef.current = now;
-    ws.send(JSON.stringify({ type: 'checkpoint', world: hw.serialize() }));
-  }, []);
-
   const send = useCallback(
     (cmd: ClientCommand) => {
       // Use the server as the single authoritative simulation host.
@@ -417,79 +418,11 @@ export const App: React.FC = () => {
     let alive = true;
     let reconnectTimer: number | null = null;
     let tickTimer: number | null = null;
-    accountIdRef.current = account.id;
-
-    const stopHostLoop = () => {
-      if (hostTickTimerRef.current !== null) {
-        clearInterval(hostTickTimerRef.current);
-        hostTickTimerRef.current = null;
-      }
-    };
-
-    const startHostLoop = () => {
-      stopHostLoop();
-      hostTickTimerRef.current = window.setInterval(() => {
-        const hw = hostWorldRef.current;
-        const mesh = meshRef.current;
-        const myId = accountIdRef.current;
-        if (!hw || !mesh || !mesh.isHost() || myId === null) return;
-        hw.step();
-        applySnapshot(hw.getSnapshot(myId));
-        mesh.broadcastSnapshot((peerId) => hw.getSnapshot(peerId));
-        sendCheckpoint(false);
-      }, TICK_MS);
-    };
-
-    const syncHostAccounts = (s: SocialStatePayload, peers: number[]) => {
-      const hw = hostWorldRef.current;
-      if (!hw) return;
-      if (s.worldRules) hw.worldRules = s.worldRules;
-      const onlineSet = new Set(peers);
-      for (const a of s.accounts) {
-        hw.ensureAccountPlayer(a.id, a.alias, a.nationName, a.flagColor);
-        hw.setPlayerOnline(a.id, onlineSet.has(a.id));
-      }
-    };
-
-    const notifyP2PStatus = (ws: WebSocket, mode: P2PMode) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        const active = mode === 'p2p-host' || mode === 'p2p-peer';
-        ws.send(JSON.stringify({ type: 'p2p_status', p2pActive: active }));
-      }
-    };
 
     const connect = () => {
       const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
       wsRef.current = ws;
-
-      const mesh = new P2PMesh(account.id, {
-        onSignalOut: (signal) => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'rtc_signal', signal }));
-          }
-        },
-        onPeerCommand: (fromId, cmd) => {
-          const hw = hostWorldRef.current;
-          if (!hw || !mesh.isHost()) return;
-          hw.handleCommand(fromId, cmd);
-          applySnapshot(hw.getSnapshot(account.id));
-          mesh.broadcastSnapshot((peerId) => hw.getSnapshot(peerId));
-          if (cmd.type === 'spawn' || cmd.type === 'upgrade' || cmd.type === 'chat') {
-            sendCheckpoint(true);
-          }
-        },
-        onPeerSnapshot: (snap) => {
-          applySnapshot(snap);
-        },
-        onModeChange: (mode, count) => {
-          if (!alive) return;
-          setP2pMode(mode);
-          setPeerCount(count);
-          notifyP2PStatus(ws, mode);
-        },
-      });
-      meshRef.current = mesh;
 
       ws.onopen = () => {
         if (alive) setConnected(true);
@@ -505,30 +438,17 @@ export const App: React.FC = () => {
         try {
           const msg = JSON.parse(ev.data) as {
             type: string;
-            accountId?: number;
             snapshot?: GameSnapshot;
             social?: SocialStatePayload;
-            onlinePeers?: number[];
-            serializedWorld?: SerializedWorld;
-            worldRules?: ActiveWorldRules;
-            signal?: RtcSignalPayload;
-            fromId?: number;
-            cmd?: ClientCommand;
             error?: string;
           };
 
           if (msg.type === 'init') {
-            const peers = msg.onlinePeers ?? [account.id];
-            onlinePeersRef.current = peers;
             if (msg.social) {
               prevSocialRef.current = msg.social;
               setSocial(msg.social);
               socialRef.current = msg.social;
             }
-
-            // Server-authoritative mode: all clients consume server snapshots.
-            hostWorldRef.current = null;
-            stopHostLoop();
             if (msg.snapshot) applySnapshot(msg.snapshot);
           } else if (msg.type === 'social') {
             if (msg.social) {
@@ -541,26 +461,8 @@ export const App: React.FC = () => {
                 setSnapshot(reEnriched);
               }
             }
-            if (msg.onlinePeers) {
-              onlinePeersRef.current = msg.onlinePeers;
-              hostWorldRef.current = null;
-              stopHostLoop();
-            }
-          } else if (msg.type === 'force_sync' && msg.serializedWorld) {
-            const hw = hostWorldRef.current;
-            if (hw && mesh.isHost()) {
-              hw.hydrate(msg.serializedWorld);
-              if (msg.worldRules) hw.worldRules = msg.worldRules;
-              if (socialRef.current) syncHostAccounts(socialRef.current, onlinePeersRef.current);
-              applySnapshot(hw.getSnapshot(account.id));
-              mesh.broadcastSnapshot((peerId) => hw.getSnapshot(peerId));
-            }
           } else if (msg.type === 'world' && msg.snapshot) {
             applySnapshot(msg.snapshot);
-          } else if (msg.type === 'rtc_signal' && msg.signal) {
-            // P2P disabled in server-authoritative mode
-          } else if (msg.type === 'relay_cmd' && msg.fromId !== undefined && msg.cmd) {
-            // Ignored in server-authoritative mode
           } else if (msg.type === 'error' && msg.error) {
             pushNotice('error', '요청 실패', msg.error);
           }
@@ -574,12 +476,8 @@ export const App: React.FC = () => {
           window.clearInterval(tickTimer);
           tickTimer = null;
         }
-        stopHostLoop();
-        mesh.destroy();
         if (!alive) return;
         setConnected(false);
-        setP2pMode('relay');
-        setPeerCount(0);
         if (ev.code === 4003) {
           void refreshMe();
           return;
@@ -588,25 +486,15 @@ export const App: React.FC = () => {
       };
     };
 
-    const onBeforeUnload = () => {
-      sendCheckpoint(true);
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-
     connect();
     return () => {
       alive = false;
-      window.removeEventListener('beforeunload', onBeforeUnload);
-      sendCheckpoint(true);
-      stopHostLoop();
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       if (tickTimer !== null) window.clearInterval(tickTimer);
-      meshRef.current?.destroy();
-      meshRef.current = null;
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [account, applySnapshot, handleSocialDiff, pushNotice, refreshMe, sendCheckpoint]);
+  }, [account, applySnapshot, handleSocialDiff, pushNotice, refreshMe]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -624,7 +512,9 @@ export const App: React.FC = () => {
         }
       } else if (e.key === 'Escape') {
         setMoveKingMode(false);
+        setSupplyMode(false);
         setSelectedTowerId(null);
+        setMenuOpen(false);
         setDialog(null);
         setSocialModal(null);
         setWorldTab(null);
@@ -704,8 +594,50 @@ export const App: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, [authLoaded, account?.id, account?.status]);
 
+  const extendDragPath = (
+    renderer: KiometRenderer,
+    snap: GameSnapshot,
+    ds: { path: number[] },
+    targetId: number
+  ) => {
+    if (ds.path.length === 0) return;
+    const firstId = ds.path[0];
+    const lastId = ds.path[ds.path.length - 1];
+    if (targetId === lastId) return;
+    if (ds.path.length >= 2 && targetId === ds.path[ds.path.length - 2]) {
+      ds.path.pop();
+      return;
+    }
+    const firstTower = renderer.getTowerFromSnapshot(snap, firstId);
+    const rangedDist = firstTower ? getTowerRangedDistance(firstTower.type) : null;
+    if (rangedDist !== null) {
+      if (towerDistance(firstId, targetId) <= rangedDist + 0.5) {
+        ds.path = [firstId, targetId];
+      }
+      return;
+    }
+    const nbrs = renderer.getNeighbors(lastId);
+    if (nbrs.includes(targetId)) {
+      if (ds.path.length <= 16 && !ds.path.includes(targetId)) {
+        ds.path.push(targetId);
+      }
+      return;
+    }
+    // Auto-snap along shortest connected road path for fast drags & multi-hop orders
+    const autoPath = findRoadPath(renderer, lastId, targetId, 6);
+    if (autoPath && autoPath.length >= 2) {
+      for (let i = 1; i < autoPath.length; i++) {
+        const hop = autoPath[i];
+        if (!ds.path.includes(hop) && ds.path.length <= 16) {
+          ds.path.push(hop);
+        }
+      }
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     audio.unlock();
+    if (menuOpen) setMenuOpen(false);
     const canvas = canvasRef.current;
     const renderer = rendererRef.current;
     const snap = snapshotRef.current;
@@ -715,7 +647,7 @@ export const App: React.FC = () => {
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const [wx, wy] = renderer.screenToWorld(sx, sy, camRef.current, rect.width, rect.height);
-    const towerId = renderer.findTowerAtWorld(wx, wy, 2.2);
+    const towerId = renderer.findTowerAtWorld(wx, wy, 2.45);
 
     const ds = dragStateRef.current;
     ds.active = true;
@@ -725,12 +657,17 @@ export const App: React.FC = () => {
     ds.lastY = e.clientY;
     ds.moved = false;
 
-    if (snap.alive && towerId !== null && e.button === 0) {
+    if (snap.alive && towerId !== null && (e.button === 0 || e.button === 2)) {
       const tower = renderer.getTowerFromSnapshot(snap, towerId);
       if (tower && tower.ownerId === snap.meId) {
         ds.mode = 'unit';
         ds.path = [towerId];
-        ds.isSupply = selectedTowerIdRef.current === towerId && !moveKingModeRef.current;
+        // Normal left-drag ALWAYS dispatches troops immediately!
+        // Supply line: right-drag, Shift+drag, or explicit supply mode toggle inside TowerOverlay.
+        ds.isSupply =
+          e.button === 2 ||
+          e.shiftKey ||
+          (supplyModeRef.current && selectedTowerIdRef.current === towerId && !moveKingModeRef.current);
         dragCursorWorldRef.current = [wx, wy];
         canvas.setPointerCapture(e.pointerId);
         return;
@@ -753,7 +690,7 @@ export const App: React.FC = () => {
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const [wx, wy] = renderer.screenToWorld(sx, sy, camRef.current, rect.width, rect.height);
-    hoveredTowerRef.current = renderer.findTowerAtWorld(wx, wy, 2.2);
+    hoveredTowerRef.current = renderer.findTowerAtWorld(wx, wy, 2.45);
 
     const ds = dragStateRef.current;
     if (!ds.active) return;
@@ -773,26 +710,8 @@ export const App: React.FC = () => {
     } else if (ds.mode === 'unit') {
       dragCursorWorldRef.current = [wx, wy];
       const hoverId = hoveredTowerRef.current;
-      if (hoverId !== null && ds.path.length > 0) {
-        const lastId = ds.path[ds.path.length - 1];
-        const firstId = ds.path[0];
-        if (hoverId === lastId) return;
-        if (ds.path.length >= 2 && hoverId === ds.path[ds.path.length - 2]) {
-          ds.path.pop();
-          return;
-        }
-        const firstTower = renderer.getTowerFromSnapshot(snap, firstId);
-        const rangedDist = firstTower ? getTowerRangedDistance(firstTower.type) : null;
-        if (rangedDist !== null) {
-          if (towerDistance(firstId, hoverId) <= rangedDist + 0.5) {
-            ds.path = [firstId, hoverId];
-          }
-          return;
-        }
-        const nbrs = renderer.getNeighbors(lastId);
-        if (nbrs.includes(hoverId) && ds.path.length <= 16) {
-          ds.path.push(hoverId);
-        }
+      if (hoverId !== null) {
+        extendDragPath(renderer, snap, ds, hoverId);
       }
     }
   };
@@ -800,6 +719,7 @@ export const App: React.FC = () => {
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     const renderer = rendererRef.current;
+    const snap = snapshotRef.current;
     const ds = dragStateRef.current;
     if (!ds.active) return;
 
@@ -807,16 +727,8 @@ export const App: React.FC = () => {
       canvas.releasePointerCapture(e.pointerId);
     }
 
-    if (ds.mode === 'unit' && ds.path.length >= 2) {
-      if (ds.isSupply) {
-        send({ type: 'supply', from: ds.path[0], path: ds.path });
-        audio.play('ping');
-      } else {
-        const moveKing = moveKingModeRef.current && selectedTowerIdRef.current === ds.path[0];
-        send({ type: 'move', path: ds.path, moveKing });
-        if (moveKing) setMoveKingMode(false);
-      }
-    } else if (!ds.moved && renderer && canvas) {
+    let releaseTowerId: number | null = null;
+    if (renderer && canvas) {
       const rect = canvas.getBoundingClientRect();
       const [wx, wy] = renderer.screenToWorld(
         e.clientX - rect.left,
@@ -825,13 +737,42 @@ export const App: React.FC = () => {
         rect.width,
         rect.height
       );
-      const clicked = renderer.findTowerAtWorld(wx, wy, 2.2);
+      releaseTowerId = renderer.findTowerAtWorld(wx, wy, 2.45);
+      // Re-sample destination at release point so fast flicks & touch drags never drop moves
+      if (ds.mode === 'unit' && snap && releaseTowerId !== null) {
+        extendDragPath(renderer, snap, ds, releaseTowerId);
+      }
+    }
+
+    if (ds.mode === 'unit' && ds.path.length >= 2) {
+      if (ds.isSupply) {
+        send({ type: 'supply', from: ds.path[0], path: ds.path });
+        setSupplyMode(false);
+        audio.play('ping');
+      } else {
+        const moveKing = moveKingModeRef.current && selectedTowerIdRef.current === ds.path[0];
+        send({ type: 'move', path: ds.path, moveKing });
+        audio.play('ping');
+        if (moveKing) setMoveKingMode(false);
+      }
+    } else if (!ds.moved && e.button === 0) {
       setMoveKingMode(false);
-      setSelectedTowerId((prev) => (prev === clicked ? null : clicked));
+      setSupplyMode(false);
+      setSelectedTowerId((prev) => (prev === releaseTowerId ? null : releaseTowerId));
     }
 
     ds.active = false;
     ds.path = [];
+    dragCursorWorldRef.current = null;
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (canvas?.hasPointerCapture(e.pointerId)) {
+      canvas.releasePointerCapture(e.pointerId);
+    }
+    dragStateRef.current.active = false;
+    dragStateRef.current.path = [];
     dragCursorWorldRef.current = null;
   };
 
@@ -975,138 +916,42 @@ export const App: React.FC = () => {
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       />
 
-      {/* Top-Left Grouped Command HUD */}
+      {/* Top-Left Minimal Contextual Tip + Compact Status Pill (matches Kiomet screenshots) */}
       <div className="hud-top-left">
-        <div className="panel hud-command-strip">
-          <div className="hud-group">
+        {snapshot?.alive && !tipDismissed && (
+          <div className="kt-context-tip">
+            <UiIcon
+              name={myMetrics.shields >= 2 ? 'chevronUp' : 'shield'}
+              size={14}
+              className="kt-tip-icon"
+            />
+            <span>
+              {me && me.towerCount < 5
+                ? '거점을 더 점령하세요 (거점을 드래그해 이동)'
+                : myMetrics.shields >= 2
+                ? '거점을 클릭해 업그레이드하세요'
+                : '거점에서 드래그해 병력을 이동하세요'}
+            </span>
             <button
               type="button"
-              className="btn btn-ghost btn-icon-only"
-              onClick={() => {
-                const next = !sfxOn;
-                setSfxOn(next);
-                audio.setSfxEnabled(next);
-              }}
-              title={sfxOn ? '효과음 끄기' : '효과음 켜기'}
+              className="kt-tip-close"
+              onClick={() => setTipDismissed(true)}
+              aria-label="안내 닫기"
             >
-              <UiIcon name={sfxOn ? 'volume' : 'mute'} size={15} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon-only"
-              onClick={() => {
-                const next = !musicOn;
-                setMusicOn(next);
-                audio.setMusicEnabled(next);
-              }}
-              title={musicOn ? '배경음악 끄기' : '배경음악 켜기'}
-            >
-              <UiIcon name={musicOn ? 'music' : 'musicOff'} size={15} />
+              ×
             </button>
           </div>
+        )}
 
-          <div className="hud-group">
-            {snapshot?.alive && snapshot.kingTowerId !== null && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => panToTower(snapshot.kingTowerId, 24)}
-                title="수도 위치로 이동 (K)"
-              >
-                <UiIcon name="crown" size={14} className="text-gold" />
-                수도
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setSocialModal({ kind: 'friends' })}
-            >
-              <UiIcon name="friends" size={14} />
-              친구
-              {pendingFriendCount > 0 && <span className="badge badge-count">{pendingFriendCount}</span>}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setSocialModal({ kind: 'alliance' })}
-            >
-              <UiIcon name="alliance" size={14} />
-              동맹
-              {pendingAllianceCount > 0 && <span className="badge badge-count">{pendingAllianceCount}</span>}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setWorldTab('congress')}
-            >
-              <UiIcon name="scale" size={14} />
-              의회
-              {activeProposalCount > 0 && <span className="badge badge-count">{activeProposalCount}</span>}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setWorldTab('merger')}
-            >
-              <UiIcon name="merge" size={14} />
-              합병
-              {pendingMergerCount > 0 && <span className="badge badge-count">{pendingMergerCount}</span>}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setWorldTab('history')}
-            >
-              <UiIcon name="history" size={14} />
-              역사
-            </button>
-            {myNationStatus === 'exiled' && (
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() => setWorldTab('exile')}
-              >
-                <UiIcon name="exile" size={14} />
-                망명
-              </button>
-            )}
-            {account.role === 'admin' && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setSocialModal({ kind: 'admin' })}
-              >
-                <UiIcon name="admin" size={14} />
-                관리
-                {pendingAdminCount > 0 && <span className="badge badge-count">{pendingAdminCount}</span>}
-              </button>
-            )}
-          </div>
-
-          <div className="hud-group">
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => void handleLogout()}
-              title="로그아웃"
-            >
-              <UiIcon name="logout" size={14} />
-              로그아웃
-            </button>
-          </div>
-        </div>
-
-        {/* Strategic Resource & Status Summary Strip */}
-        <div className="panel hud-metrics-strip">
+        <div className="panel hud-metrics-strip compact">
           {snapshot?.alive && me ? (
             <>
               <span className="hud-metric">
-                <span>점수</span>
                 <strong>{me.score}</strong>
                 <span className="hud-metric-rate">+{myMetrics.income}/초</span>
               </span>
@@ -1136,15 +981,9 @@ export const App: React.FC = () => {
               <span className="hud-metric-sep" />
             </>
           )}
-          <span className={`hud-net-status ${p2pMode !== 'relay' ? 'direct' : ''}`}>
+          <span className={`hud-net-status ${connected ? 'direct' : ''}`}>
             <span className={`online-dot ${connected ? 'on' : ''}`} />
-            {p2pMode === 'p2p-host'
-              ? `P2P 호스트${peerCount > 0 ? ` (${peerCount})` : ''}`
-              : p2pMode === 'p2p-peer'
-              ? 'P2P 직결'
-              : connected
-              ? '서버 중계'
-              : '연결 중'}
+            {connected ? '실시간' : '연결 중'}
           </span>
         </div>
 
@@ -1152,6 +991,12 @@ export const App: React.FC = () => {
           <div className="hud-king-banner">
             <UiIcon name="unlock" size={13} />
             수도 이동 모드 활성 — 인접 거점으로 드래그하세요
+          </div>
+        )}
+        {supplyMode && (
+          <div className="hud-law-banner">
+            <UiIcon name="supply" size={13} />
+            보급선 설정 모드 — 선택한 거점에서 인접 거점으로 드래그하세요
           </div>
         )}
         {myNationStatus === 'exiled' && (
@@ -1341,9 +1186,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Bottom-Right Minimap, Controls & Reference Links */}
+      {/* Bottom-Right Minimap & Minimal Hamburger Menu Drawer (matches Kiomet screenshots) */}
       <div className="hud-bottom-right-stack">
-        {snapshot && snapshot.alive && (
+        {snapshot && snapshot.alive && showMinimap && (
           <Minimap
             snapshot={snapshot}
             camRef={camRef}
@@ -1354,42 +1199,229 @@ export const App: React.FC = () => {
             }}
           />
         )}
-        <div className="panel hud-bottom-right-bar">
-          <div className="hud-group">
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon-only"
-              onClick={() => {
-                camRef.current.zoom = Math.min(52, camRef.current.zoom * 1.2);
-              }}
-              title="확대"
-            >
-              <UiIcon name="plus" size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon-only"
-              onClick={() => {
-                camRef.current.zoom = Math.max(2.6, camRef.current.zoom * 0.83);
-              }}
-              title="축소"
-            >
-              <UiIcon name="minus" size={14} />
-            </button>
+
+        {menuOpen && (
+          <div className="panel kt-menu-drawer" onPointerDown={(e) => e.stopPropagation()}>
+            <div className="kt-menu-section">
+              {snapshot?.alive && snapshot.kingTowerId !== null && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm kt-menu-item"
+                  onClick={() => {
+                    panToTower(snapshot.kingTowerId, 24);
+                    setMenuOpen(false);
+                  }}
+                >
+                  <UiIcon name="crown" size={14} className="text-gold" />
+                  <span>수도 위치 (K)</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setSocialModal({ kind: 'friends' });
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="friends" size={14} />
+                <span>친구</span>
+                {pendingFriendCount > 0 && <span className="badge badge-count">{pendingFriendCount}</span>}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setSocialModal({ kind: 'alliance' });
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="alliance" size={14} />
+                <span>동맹 · 외교</span>
+                {pendingAllianceCount > 0 && <span className="badge badge-count">{pendingAllianceCount}</span>}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setWorldTab('congress');
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="scale" size={14} />
+                <span>세계 의회</span>
+                {activeProposalCount > 0 && <span className="badge badge-count">{activeProposalCount}</span>}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setWorldTab('merger');
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="merge" size={14} />
+                <span>국가 합병</span>
+                {pendingMergerCount > 0 && <span className="badge badge-count">{pendingMergerCount}</span>}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setWorldTab('history');
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="history" size={14} />
+                <span>세계 역사</span>
+              </button>
+              {myNationStatus === 'exiled' && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm kt-menu-item"
+                  onClick={() => {
+                    setWorldTab('exile');
+                    setMenuOpen(false);
+                  }}
+                >
+                  <UiIcon name="exile" size={14} />
+                  <span>망명 정부</span>
+                </button>
+              )}
+              {account.role === 'admin' && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm kt-menu-item"
+                  onClick={() => {
+                    setSocialModal({ kind: 'admin' });
+                    setMenuOpen(false);
+                  }}
+                >
+                  <UiIcon name="admin" size={14} />
+                  <span>관리자</span>
+                  {pendingAdminCount > 0 && <span className="badge badge-count">{pendingAdminCount}</span>}
+                </button>
+              )}
+            </div>
+
+            <div className="kt-menu-divider" />
+
+            <div className="kt-menu-section">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => setShowMinimap((v) => !v)}
+              >
+                <UiIcon name="map" size={14} />
+                <span>{showMinimap ? '미니맵 숨기기' : '미니맵 표시'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setDialog('towers');
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="book" size={14} />
+                <span>건물 도감</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setDialog('units');
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="shield" size={14} />
+                <span>병력 도감</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm kt-menu-item"
+                onClick={() => {
+                  setDialog('help');
+                  setMenuOpen(false);
+                }}
+              >
+                <UiIcon name="help" size={14} />
+                <span>도움말</span>
+              </button>
+            </div>
+
+            <div className="kt-menu-divider" />
+
+            <div className="kt-menu-row">
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                onClick={() => {
+                  const next = !sfxOn;
+                  setSfxOn(next);
+                  audio.setSfxEnabled(next);
+                }}
+                title={sfxOn ? '효과음 끄기' : '효과음 켜기'}
+              >
+                <UiIcon name={sfxOn ? 'volume' : 'mute'} size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                onClick={() => {
+                  const next = !musicOn;
+                  setMusicOn(next);
+                  audio.setMusicEnabled(next);
+                }}
+                title={musicOn ? '배경음악 끄기' : '배경음악 켜기'}
+              >
+                <UiIcon name={musicOn ? 'music' : 'musicOff'} size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                onClick={() => {
+                  camRef.current.zoom = Math.min(52, camRef.current.zoom * 1.2);
+                }}
+                title="확대"
+              >
+                <UiIcon name="plus" size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                onClick={() => {
+                  camRef.current.zoom = Math.max(2.6, camRef.current.zoom * 0.83);
+                }}
+                title="축소"
+              >
+                <UiIcon name="minus" size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon-only"
+                onClick={() => void handleLogout()}
+                title="로그아웃"
+              >
+                <UiIcon name="logout" size={14} />
+              </button>
+            </div>
           </div>
-          <div className="hud-group">
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('towers')}>
-              <UiIcon name="book" size={13} />
-              건물
-            </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('units')}>
-              병력
-            </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDialog('help')}>
-              <UiIcon name="help" size={13} />
-              도움말
-            </button>
-          </div>
+        )}
+
+        <div className="kt-corner-controls">
+          <button
+            type="button"
+            className="kt-hamburger-btn"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-label="메뉴 열기"
+            title="메뉴"
+          >
+            <UiIcon name={menuOpen ? 'close' : 'menu'} size={22} />
+            {pendingFriendCount + pendingAllianceCount + activeProposalCount + pendingMergerCount + pendingAdminCount > 0 && (
+              <span className="kt-menu-dot" />
+            )}
+          </button>
         </div>
       </div>
 
@@ -1401,7 +1433,15 @@ export const App: React.FC = () => {
           screenX={overlayX}
           screenY={overlayY}
           moveKingMode={moveKingMode}
-          onToggleMoveKing={() => setMoveKingMode((v) => !v)}
+          supplyMode={supplyMode}
+          onToggleMoveKing={() => {
+            setSupplyMode(false);
+            setMoveKingMode((v) => !v);
+          }}
+          onToggleSupplyMode={() => {
+            setMoveKingMode(false);
+            setSupplyMode((v) => !v);
+          }}
           onUpgrade={(towerId, towerType) => send({ type: 'upgrade', towerId, towerType })}
           onAlliance={(targetId, breakAlliance) => send({ type: 'alliance', targetId, breakAlliance })}
           onClearSupply={(towerId) => send({ type: 'supply', from: towerId, path: null })}
@@ -1411,6 +1451,7 @@ export const App: React.FC = () => {
           }}
           onClose={() => {
             setMoveKingMode(false);
+            setSupplyMode(false);
             setSelectedTowerId(null);
           }}
         />

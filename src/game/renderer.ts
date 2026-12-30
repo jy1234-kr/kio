@@ -97,10 +97,10 @@ export class KiometRenderer {
   // Canvas 2D fallback buffer if WebGL context is unavailable
   private bgCanvas: HTMLCanvasElement;
   private bgCtx: CanvasRenderingContext2D;
-  private lastBgTick = -1;
+  private lastBgSnapshot: GameSnapshot | null = null;
   private lastBgMeId = -1;
   private lastBgRelationKey = '';
-  private lastExpandedTick = -1;
+  private lastExpandedSnapshot: GameSnapshot | null = null;
 
   constructor() {
     const total = GRID_SIZE * GRID_SIZE;
@@ -135,7 +135,7 @@ export class KiometRenderer {
     if (!snapshot.sparseTowers) {
       return snapshot.towers;
     }
-    if (this.lastExpandedTick !== snapshot.tick) {
+    if (this.lastExpandedSnapshot !== snapshot) {
       const total = GRID_SIZE * GRID_SIZE;
       for (let id = 0; id < total; id++) {
         this.expandedTowers[id] = this.baseTowerCache[id];
@@ -146,7 +146,7 @@ export class KiometRenderer {
           this.expandedTowers[t.id] = t;
         }
       }
-      this.lastExpandedTick = snapshot.tick;
+      this.lastExpandedSnapshot = snapshot;
     }
     return this.expandedTowers;
   }
@@ -261,9 +261,6 @@ export class KiometRenderer {
     const h = this.bgCanvas.height;
     const img = this.bgCtx.createImageData(w, h);
     const data = img.data;
-    const baseR = 35;
-    const baseG = 50;
-    const baseB = 64;
 
     const towerOwnerId = new Array<number | null>(GRID_SIZE * GRID_SIZE).fill(null);
     const towerTeam = new Array<TeamColor>(GRID_SIZE * GRID_SIZE).fill('Gray');
@@ -329,29 +326,30 @@ export class KiometRenderer {
 
         const idx = (py * w + px) * 4;
         const vis = visibility[best1Id];
-        const noise = (((px * 13 + py * 29) ^ (px * py)) & 3) * 1.4;
-        let r = baseR + noise;
-        let g = baseG + noise;
-        let b = baseB + noise;
+        const noise = (((px * 13 + py * 29) ^ (px * py)) & 3) * 1.1;
+        // Darker midnight fog vs lighter slate explored region
+        let r = (29 + (45 - 29) * vis) + noise;
+        let g = (38 + (56 - 38) * vis) + noise;
+        let b = (48 + (68 - 48) * vis) + noise;
 
-        if (best1Team !== 'Gray' && vis > 0.05) {
+        if (best1Team !== 'Gray') {
           const rgb = TEAM_RGB[best1Team];
-          const fillAmt = 0.24 * vis;
+          const visBlend = 0.25 + 0.75 * vis;
+          const fillAmt = (best1Team === 'Blue' ? 0.28 : 0.22) * visBlend;
           r = r * (1 - fillAmt) + rgb[0] * fillAmt;
           g = g * (1 - fillAmt) + rgb[1] * fillAmt;
           b = b * (1 - fillAmt) + rgb[2] * fillAmt;
-          const glow = minBorderDist < 2.2 ? (1 - minBorderDist / 2.2) ** 2 : 0;
-          const rim = minBorderDist < 0.6 ? 1 - minBorderDist / 0.6 : 0;
-          const bf = Math.min(1, (glow * 0.35 + rim * 0.9) * vis);
-          r = r * (1 - bf) + (rgb[0] * 0.85 + 38) * bf;
-          g = g * (1 - bf) + (rgb[1] * 0.85 + 38) * bf;
-          b = b * (1 - bf) + (rgb[2] * 0.85 + 38) * bf;
+          const glow = minBorderDist < 2.8 ? (1 - minBorderDist / 2.8) ** 1.85 : 0;
+          const rim = minBorderDist < 0.65 ? 1 - minBorderDist / 0.65 : 0;
+          const bf = Math.min(1, (glow * 0.42 + rim * 0.94) * visBlend);
+          r = r * (1 - bf) + Math.min(255, rgb[0] * 0.8 + 52) * bf;
+          g = g * (1 - bf) + Math.min(255, rgb[1] * 0.8 + 52) * bf;
+          b = b * (1 - bf) + Math.min(255, rgb[2] * 0.8 + 52) * bf;
         }
 
-        const shade = 0.78 + 0.22 * vis;
-        data[idx] = Math.min(255, Math.max(0, Math.round(r * shade)));
-        data[idx + 1] = Math.min(255, Math.max(0, Math.round(g * shade)));
-        data[idx + 2] = Math.min(255, Math.max(0, Math.round(b * shade)));
+        data[idx] = Math.min(255, Math.max(0, Math.round(r)));
+        data[idx + 1] = Math.min(255, Math.max(0, Math.round(g)));
+        data[idx + 2] = Math.min(255, Math.max(0, Math.round(b)));
         data[idx + 3] = 255;
       }
     }
@@ -372,7 +370,7 @@ export class KiometRenderer {
 
     const mePlayer = snapshot.players.find((p) => p.id === snapshot.meId);
     const relationKey = `${snapshot.alive ? 1 : 0}:${(mePlayer?.allies ?? []).join(',')}`;
-    if (this.lastBgTick !== snapshot.tick || this.lastBgMeId !== snapshot.meId || this.lastBgRelationKey !== relationKey) {
+    if (this.lastBgSnapshot !== snapshot || this.lastBgMeId !== snapshot.meId || this.lastBgRelationKey !== relationKey) {
       if (snapshot.sparseTowers) {
         this.teamCodes.fill(0);
         for (let i = 0; i < snapshot.towers.length; i++) {
@@ -392,7 +390,7 @@ export class KiometRenderer {
       } else {
         this.updateFallbackBg(snapshot, allTowers, visibility);
       }
-      this.lastBgTick = snapshot.tick;
+      this.lastBgSnapshot = snapshot;
       this.lastBgMeId = snapshot.meId;
       this.lastBgRelationKey = relationKey;
     }
@@ -457,15 +455,15 @@ export class KiometRenderer {
       ctx.restore();
     }
 
-    // 2. Original subtle pill-capped road network (grid-culled O(visible))
+    // 2. Original subtle hairline road network (grid-culled O(visible))
     if (cam.zoom >= 5.2) {
       ctx.lineCap = 'round';
-      ctx.lineWidth = 0.24;
+      ctx.lineWidth = Math.max(0.11, Math.min(0.22, 1.35 / cam.zoom));
       ctx.beginPath();
       for (let gy = minGy; gy <= maxGy; gy++) {
         for (let gx = minGx; gx <= maxGx; gx++) {
           const id = gy * GRID_SIZE + gx;
-          if (visibility[id] <= 0.12) continue;
+          if (visibility[id] <= 0.1) continue;
           const [x1, y1] = this.worldPosCache[id];
           for (const nid of this.neighborCache[id]) {
             if (nid <= id) continue;
@@ -476,19 +474,43 @@ export class KiometRenderer {
           }
         }
       }
-      ctx.strokeStyle = 'rgba(205, 220, 235, 0.085)';
+      ctx.strokeStyle = 'rgba(205, 220, 236, 0.12)';
       ctx.stroke();
     }
 
-    // 3. Highlighted supply lines (exact road.frag pill glow + scrolling pulse)
+    // 2b. Highlight reachable connected roads from active drag tail (or hovered owned tower)
+    const activeRoadSource =
+      opts.dragPath.length > 0
+        ? opts.dragPath[opts.dragPath.length - 1]
+        : opts.hoveredTowerId !== null && allTowers[opts.hoveredTowerId]?.ownerId === snapshot.meId
+        ? opts.hoveredTowerId
+        : null;
+    if (activeRoadSource !== null && cam.zoom >= 5.2) {
+      const [sx, sy] = this.worldPosCache[activeRoadSource];
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 0.22;
+      ctx.strokeStyle = opts.dragPath.length > 0 ? 'rgba(182, 224, 255, 0.42)' : 'rgba(162, 210, 255, 0.22)';
+      ctx.beginPath();
+      for (const nid of this.neighborCache[activeRoadSource]) {
+        const [nx, ny] = this.worldPosCache[nid];
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(nx, ny);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 3. Supply lines (authentic Kiomet crisp white-blue line with scrolling white chevrons)
     const timeSec = opts.now * 0.001;
     const supplyScan = snapshot.sparseTowers ? snapshot.towers : allTowers;
     for (const t of supplyScan) {
       if (!t.supply || t.supply.length < 2) continue;
       if (t.ownerId !== snapshot.meId) continue;
-      const show = opts.showAllSupplies || opts.selectedTowerId === t.id || opts.hoveredTowerId === t.id;
-      if (!show) continue;
-      this.drawRoadShaderPath(ctx, t.supply, TEAM_HEX.Blue, timeSec, 0.85, 0.42);
+      const alwaysShow = t.supply.length >= 2;
+      const alpha = opts.showAllSupplies || opts.selectedTowerId === t.id || opts.hoveredTowerId === t.id ? 0.92 : alwaysShow ? 0.56 : 0;
+      if (alpha <= 0) continue;
+      this.drawRoadShaderPath(ctx, t.supply, '#8fd0ff', timeSec, alpha, 0.30);
     }
 
     // 4. Ranged weapon range ring (Artillery, Silo, Launcher)
@@ -512,11 +534,20 @@ export class KiometRenderer {
       }
     }
 
-    // 5. Active drag path preview
+    // 5. Active drag path preview (shows crisp chevron path + destination target ring)
     if (opts.dragPath.length >= 1) {
-      const color = opts.dragIsSupply ? '#a29bfe' : TEAM_HEX.Blue;
+      const color = opts.dragIsSupply ? '#b9a3ff' : '#8ed1ff';
       if (opts.dragPath.length >= 2) {
-        this.drawRoadShaderPath(ctx, opts.dragPath, color, timeSec * 1.4, 0.92, 0.46);
+        this.drawRoadShaderPath(ctx, opts.dragPath, color, timeSec * 1.5, 0.96, 0.36);
+        const destId = opts.dragPath[opts.dragPath.length - 1];
+        const [dx, dy] = this.worldPosCache[destId];
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(dx, dy, 1.46 + Math.sin(timeSec * 8) * 0.12, 0, Math.PI * 2);
+        ctx.strokeStyle = opts.dragIsSupply ? 'rgba(196, 174, 255, 0.85)' : 'rgba(218, 240, 255, 0.88)';
+        ctx.lineWidth = 0.11;
+        ctx.stroke();
+        ctx.restore();
       }
       if (opts.dragCursorWorld) {
         const lastId = opts.dragPath[opts.dragPath.length - 1];
@@ -525,10 +556,10 @@ export class KiometRenderer {
         ctx.beginPath();
         ctx.moveTo(lx, ly);
         ctx.lineTo(opts.dragCursorWorld[0], opts.dragCursorWorld[1]);
-        ctx.strokeStyle = 'rgba(116,185,255,0.55)';
-        ctx.lineWidth = 0.22;
+        ctx.strokeStyle = opts.dragIsSupply ? 'rgba(196, 174, 255, 0.65)' : 'rgba(200, 232, 255, 0.62)';
+        ctx.lineWidth = 0.18;
         ctx.lineCap = 'round';
-        ctx.setLineDash([0.45, 0.45]);
+        ctx.setLineDash([0.38, 0.42]);
         ctx.stroke();
         ctx.restore();
       }
@@ -551,9 +582,16 @@ export class KiometRenderer {
         const team = getTeamColor(snapshot, t.ownerId);
         const baseHex = TEAM_HEX[team];
         const active = t.empTicks === 0;
-        const boost = 0.1 + (isSelected ? 0.1 : 0) + (isHovered ? 0.05 : 0) - (active ? 0 : 0.15);
-      const stroke = t.empTicks > 0 ? '#74e4ff' : adjustColor(baseHex, boost);
-      const fill = team === 'Gray' ? null : adjustColor(baseHex, active ? 0 : -0.15);
+        const boost = 0.12 + (isSelected ? 0.1 : 0) + (isHovered ? 0.06 : 0) - (active ? 0 : 0.15);
+      const stroke =
+        t.empTicks > 0
+          ? '#74e4ff'
+          : team === 'Gray'
+          ? isHovered || isSelected
+            ? 'rgba(232, 240, 248, 0.88)'
+            : 'rgba(198, 212, 226, 0.54)'
+          : adjustColor(baseHex, boost);
+      const fill = team === 'Gray' ? null : adjustColor(baseHex, active ? 0.04 : -0.15);
 
       ctx.save();
       ctx.globalAlpha = vis < 0.7 ? 0.45 + vis * 0.5 : 1.0;
@@ -622,16 +660,16 @@ export class KiometRenderer {
         ctx.setLineDash([]);
       }
 
-      // Floating King (Ruler) crown directly above the tower
+      // Crisp King (Ruler) crown directly beneath capital tower matching real Kiomet screenshot
       if ((t.units.Ruler ?? 0) > 0) {
         ctx.save();
-        ctx.translate(0, -1.16);
-        ctx.scale(0.88, 0.88);
+        ctx.translate(0, 1.05);
+        ctx.scale(0.86, 0.86);
         const crown = getUnitPath2D('Ruler');
-        ctx.fillStyle = '#ffd166';
+        ctx.fillStyle = team === 'Blue' ? '#d8eeff' : team === 'Red' ? '#ffd0c6' : '#f0e2b2';
         ctx.fill(crown);
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 0.065;
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 0.07;
         ctx.stroke(crown);
         ctx.restore();
       }
@@ -749,12 +787,9 @@ export class KiometRenderer {
       const cx = info.sx / info.count;
       const cy = info.sy / info.count;
       const span = Math.max(info.maxX - info.minX, info.maxY - info.minY, 8);
-      const fontWorld = Math.max(1.8, Math.min(8.5, Math.max(span * 0.14, 24 / Math.max(zoom, 2))));
-      ctx.font = `600 ${fontWorld}px system-ui, -apple-system, sans-serif`;
-      ctx.lineWidth = fontWorld * 0.12;
-      ctx.strokeStyle = 'rgba(12, 18, 24, 0.32)';
-      ctx.fillStyle = ownerId === snapshot.meId ? 'rgba(235, 246, 255, 0.72)' : 'rgba(255, 255, 255, 0.62)';
-      ctx.strokeText(label, cx, cy);
+      const fontWorld = Math.max(1.7, Math.min(7.8, Math.max(span * 0.135, 22 / Math.max(zoom, 2))));
+      ctx.font = `500 ${fontWorld}px system-ui, -apple-system, sans-serif`;
+      ctx.fillStyle = ownerId === snapshot.meId ? 'rgba(232, 244, 255, 0.58)' : 'rgba(255, 255, 255, 0.52)';
       ctx.fillText(label, cx, cy);
     }
     ctx.restore();
@@ -767,53 +802,87 @@ export class KiometRenderer {
     stroke: string,
     fill: string | null
   ): void {
-    const unitOrder: UnitType[] = ['Nuke', 'Emp', 'Shell', 'Chopper', 'Bomber', 'Fighter', 'Tank', 'Soldier', 'Shield'];
+    const unitOrder: UnitType[] = ['Nuke', 'Emp', 'Shell', 'Chopper', 'Bomber', 'Fighter', 'Tank', 'Soldier'];
     const entries: { unit: UnitType; count: number }[] = [];
     for (const u of unitOrder) {
       const c = t.units[u] ?? 0;
       if (c > 0) entries.push({ unit: u, count: c });
     }
+
+    // Subtle crisp tiny shield dots hugging the base (authentic Kiomet dot-cluster look)
+    const shields = t.units.Shield ?? 0;
+    if (shields > 0 && team !== 'Gray') {
+      const dots = Math.min(5, Math.ceil(shields / 3));
+      const spacing = 0.34;
+      const startX = -((dots - 1) * spacing) / 2;
+      ctx.fillStyle = team === 'Blue' ? 'rgba(164, 212, 255, 0.85)' : team === 'Purple' ? 'rgba(202, 168, 255, 0.85)' : 'rgba(255, 160, 146, 0.85)';
+      for (let i = 0; i < dots; i++) {
+        ctx.beginPath();
+        ctx.arc(startX + i * spacing, 1.06 + (t.units.Ruler ? 0.52 : 0), 0.11, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     if (entries.length === 0) return;
 
-    const visible = entries.slice(0, 4);
-    const spacing = 0.86;
+    const baseOffsetY = (t.units.Ruler ? 0.5 : 0) + (shields > 0 && team !== 'Gray' ? 0.25 : 0);
+    const visible = entries.slice(0, 3);
+    const spacing = 0.92;
     const startX = -((visible.length - 1) * spacing) / 2;
-    ctx.font = 'bold 0.44px system-ui, -apple-system, sans-serif';
+    ctx.font = '600 0.42px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
 
     visible.forEach(({ unit, count }, idx) => {
       const bx = startX + idx * spacing;
-      const by = 1.28;
+      const by = 1.24 + baseOffsetY;
+
+      // Render mini dot cluster for Soldiers matching Kiomet screenshots when count is small
+      if (unit === 'Soldier' && visible.length === 1 && count <= 8) {
+        const cols = Math.min(4, count);
+        for (let i = 0; i < count; i++) {
+          const col = i % 4;
+          const row = Math.floor(i / 4);
+          const dx = (col - (cols - 1) / 2) * 0.34;
+          const dy = by - 0.08 + row * 0.32;
+          ctx.beginPath();
+          ctx.arc(dx, dy, 0.125, 0, Math.PI * 2);
+          ctx.fillStyle = team === 'Gray' ? 'rgba(210, 222, 232, 0.65)' : fill ?? '#74b9ff';
+          ctx.fill();
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 0.04;
+          ctx.stroke();
+        }
+        return;
+      }
+
       ctx.save();
       ctx.translate(bx - 0.16, by);
-      ctx.scale(0.56, 0.56);
+      ctx.scale(0.54, 0.54);
       const uPath = getUnitPath2D(unit);
-      if (unit === 'Shield') {
-        ctx.fillStyle = team === 'Gray' ? 'rgba(130,130,130,0.45)' : SHIELD_HEX[team];
-      } else if (unit === 'Nuke') {
+      if (unit === 'Nuke') {
         ctx.fillStyle = '#ff6b6b';
       } else if (unit === 'Emp') {
         ctx.fillStyle = '#74e4ff';
       } else if (unit === 'Shell') {
         ctx.fillStyle = '#ffd166';
       } else {
-        ctx.fillStyle = fill ?? 'rgba(102,102,102,0.5)';
+        ctx.fillStyle = fill ?? 'rgba(130,145,160,0.6)';
       }
       ctx.fill(uPath);
-      ctx.strokeStyle = unit === 'Shield' ? '#c8dcff' : stroke;
-      ctx.lineWidth = 0.085;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 0.08;
       ctx.stroke(uPath);
       ctx.restore();
 
-      ctx.fillStyle = '#101820';
+      ctx.fillStyle = '#0e161f';
       ctx.fillText(String(count), bx + 0.06, by + 0.04);
-      ctx.fillStyle = unit === 'Shield' ? '#b8d8ff' : '#ffffff';
+      ctx.fillStyle = 'rgba(244, 249, 255, 0.94)';
       ctx.fillText(String(count), bx + 0.03, by + 0.01);
     });
   }
 
-  // Visual port of client/src/shaders/road.frag (soft pill + scrolling luminous chevrons)
+  // Visual port of client/src/shaders/road.frag — crisp thin line with evenly spaced white chevrons (matching screenshot)
   private drawRoadShaderPath(
     ctx: CanvasRenderingContext2D,
     path: number[],
@@ -826,10 +895,10 @@ export class KiometRenderer {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Outer soft pill halo
-    ctx.globalAlpha = alpha * 0.28;
+    // Subtle soft glow underneath
+    ctx.globalAlpha = alpha * 0.22;
     ctx.strokeStyle = color;
-    ctx.lineWidth = lineWidth * 1.65;
+    ctx.lineWidth = lineWidth * 1.9;
     ctx.beginPath();
     path.forEach((id, i) => {
       const [x, y] = this.worldPosCache[id];
@@ -838,36 +907,37 @@ export class KiometRenderer {
     });
     ctx.stroke();
 
-    // Inner animated pulse dash
-    ctx.globalAlpha = alpha * 0.9;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = lineWidth * 0.62;
-    ctx.setLineDash([0.65, 0.72]);
-    ctx.lineDashOffset = -timeSec * 3.1;
+    // Crisp hairline core path
+    ctx.globalAlpha = alpha * 0.68;
+    ctx.strokeStyle = '#e6f3ff';
+    ctx.lineWidth = Math.max(0.11, lineWidth * 0.34);
     ctx.stroke();
-    ctx.setLineDash([]);
 
-    // Moving chevrons matching original directional arrows
+    // Multiple evenly spaced scrolling white chevrons matching landgrab screenshot
     for (let i = 0; i < path.length - 1; i++) {
       const [x1, y1] = this.worldPosCache[path[i]];
       const [x2, y2] = this.worldPosCache[path[i + 1]];
+      const segLen = Math.hypot(x2 - x1, y2 - y1);
       const angle = Math.atan2(y2 - y1, x2 - x1);
-      const t = (timeSec * 0.65) % 1;
-      const mx = x1 + (x2 - x1) * t;
-      const my = y1 + (y2 - y1) * t;
-      ctx.save();
-      ctx.translate(mx, my);
-      ctx.rotate(angle);
-      ctx.fillStyle = '#e8f4ff';
-      ctx.globalAlpha = alpha * 0.95;
-      ctx.beginPath();
-      ctx.moveTo(0.38, 0);
-      ctx.lineTo(-0.26, 0.26);
-      ctx.lineTo(-0.1, 0);
-      ctx.lineTo(-0.26, -0.26);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
+      const chevronCount = Math.max(2, Math.floor(segLen / 1.9));
+      for (let k = 0; k < chevronCount; k++) {
+        const t = ((timeSec * 0.55 + k / chevronCount) % 1);
+        const mx = x1 + (x2 - x1) * t;
+        const my = y1 + (y2 - y1) * t;
+        ctx.save();
+        ctx.translate(mx, my);
+        ctx.rotate(angle);
+        ctx.fillStyle = '#f2f8ff';
+        ctx.globalAlpha = alpha * 0.92;
+        ctx.beginPath();
+        ctx.moveTo(0.28, 0);
+        ctx.lineTo(-0.20, 0.21);
+        ctx.lineTo(-0.08, 0);
+        ctx.lineTo(-0.20, -0.21);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
     }
     ctx.restore();
   }
@@ -894,7 +964,7 @@ export class KiometRenderer {
 
     const team = getTeamColor(snapshot, f.ownerId);
     const baseHex = TEAM_HEX[team];
-    const stroke = adjustColor(baseHex, 0.15);
+    const stroke = adjustColor(baseHex, 0.16);
 
     const priority: UnitType[] = ['Nuke', 'Emp', 'Shell', 'Ruler', 'Chopper', 'Bomber', 'Fighter', 'Tank', 'Soldier', 'Shield'];
     let lead: UnitType = 'Soldier';
@@ -907,6 +977,19 @@ export class KiometRenderer {
     }
     for (const u of ALL_UNITS) count += f.units[u] ?? 0;
 
+    // Subtle marching path line from origin to destination for active player forces
+    if (f.ownerId === snapshot.meId && f.path.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.strokeStyle = 'rgba(200, 232, 255, 0.24)';
+      ctx.lineWidth = 0.09;
+      ctx.setLineDash([0.3, 0.35]);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Nuke ground-zero target reticle
     if (lead === 'Nuke') {
       ctx.save();
@@ -915,6 +998,24 @@ export class KiometRenderer {
       ctx.strokeStyle = `rgba(255, 90, 70, ${0.45 + 0.4 * Math.sin(timeSec * 10)})`;
       ctx.lineWidth = 0.075;
       ctx.stroke(getExtraPath2D('target'));
+      ctx.restore();
+    }
+
+    // Trailing crisp unit dot cluster behind moving armies (matches real Kiomet screenshots!)
+    if (count > 1 && lead === 'Soldier') {
+      const trailDots = Math.min(6, count - 1);
+      ctx.save();
+      for (let i = 1; i <= trailDots; i++) {
+        const back = i * 0.26;
+        const spread = ((i % 2 === 0 ? 1 : -1) * ((i * 7) % 5) * 0.045);
+        const tx = fx - Math.cos(angle) * back - Math.sin(angle) * spread;
+        const ty = fy - Math.sin(angle) * back + Math.cos(angle) * spread;
+        ctx.beginPath();
+        ctx.arc(tx, ty, 0.12, 0, Math.PI * 2);
+        ctx.fillStyle = baseHex;
+        ctx.globalAlpha = Math.max(0.42, 0.9 - i * 0.08);
+        ctx.fill();
+      }
       ctx.restore();
     }
 

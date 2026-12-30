@@ -54,9 +54,9 @@ float quantize(float v, float steps, float border) {
 vec3 teamBaseColor(float id) {
   bool is_self = id < (1.5 / 255.0);
   bool is_ally = id < (127.5 / 255.0);
-  if (is_self) return vec3(0.42, 0.76, 1.0);   // Kiomet sky blue
-  if (is_ally) return vec3(0.62, 0.36, 1.0);   // Kiomet violet ally
-  return vec3(0.92, 0.31, 0.25);               // Kiomet coral red enemy
+  if (is_self) return vec3(0.45, 0.77, 1.0);   // Kiomet bright sky blue (landgrab)
+  if (is_ally) return vec3(0.66, 0.43, 1.0);   // Kiomet violet ally
+  return vec3(0.96, 0.35, 0.27);               // Kiomet coral red enemy (Curiosity / 778)
 }
 
 void main() {
@@ -66,20 +66,26 @@ void main() {
   vec2 vCell = worldPos / uCellSize;
 
   float uDerivative = 1.0 / (uZoom * uCellSize);
-  vec3 midnight = vec3(0.165, 0.215, 0.275);
-  float falloff = smoothstep(-0.2, -0.05, -uDerivative);
-  vec3 baseBg = midnight * 0.88 + quantize(noise(vCell), 5.0, 0.05) * 0.045 * falloff;
+  float falloff = smoothstep(-0.22, -0.04, -uDerivative);
+
+  // Authentic Kiomet matte midnight fog vs lighter cool-slate explored neutral region
+  vec3 fogBg = vec3(0.112, 0.148, 0.186);
+  vec3 exploredBg = vec3(0.176, 0.220, 0.268);
+  float nCloud = quantize(noise(vCell * 0.42), 4.0, 0.14);
+  float nFine = noise(vCell * 1.15);
+  fogBg += (nCloud * 0.032 + nFine * 0.008) * falloff;
+  exploredBg += (nCloud * 0.030 + nFine * 0.010) * falloff;
 
   vec2 towerID = floor(vCell);
   vec2 cellFract = vCell - towerID;
   float invGrid = 1.0 / uGridSize;
 
-  // Outside world bounds — seamless ocean fade into midnight horizon
+  // Outside world bounds — seamless ocean fade into deep midnight horizon
   if (vCell.x < 0.0 || vCell.y < 0.0 || vCell.x > uGridSize || vCell.y > uGridSize) {
     float dx = max(0.0, max(-vCell.x, vCell.x - uGridSize));
     float dy = max(0.0, max(-vCell.y, vCell.y - uGridSize));
     float borderFade = exp(-length(vec2(dx, dy)) * 0.25);
-    gl_FragColor = vec4(mix(midnight * 0.54, midnight * 0.82, borderFade), 1.0);
+    gl_FragColor = vec4(mix(fogBg * 0.72, fogBg, borderFade), 1.0);
     return;
   }
 
@@ -115,9 +121,8 @@ void main() {
     }
   }
 
-  // Pass 2: exact Euclidean distance to closest Voronoi polygon bisector (zero skipped edges, 100% WebGL1 safe)
+  // Pass 2: exact Euclidean distance to closest Voronoi polygon bisector (zero skipped edges, WebGL1 safe)
   float minBorderDist = 2.0;
-  float minAnyDist = 2.0;
   for (int ix = -1; ix <= 1; ix++) {
     for (int iy = -1; iy <= 1; iy++) {
       vec2 offset = vec2(float(ix), float(iy));
@@ -134,9 +139,8 @@ void main() {
       float edgeDist = dot(mid - cellFract, diffVec / len);
       if (edgeDist >= -0.02) {
         float clampedEdge = max(edgeDist, 0.0);
-        minAnyDist = min(minAnyDist, clampedEdge);
         float nidCode = inBounds > 0.5 ? v.z : 0.0;
-        // Separate distinct nations (neutral vs owned, self vs enemy, AND enemy vs enemy!)
+        // Separate distinct nations (neutral vs owned, self vs enemy, AND enemy vs enemy / ally vs ally)
         if (abs(nidCode - bestId) > (0.5 / 255.0)) {
           minBorderDist = min(minBorderDist, clampedEdge);
         }
@@ -144,40 +148,40 @@ void main() {
     }
   }
 
-  float visibility = num / max(denom, 0.0001);
-  vec3 color = baseBg;
+  float visibility = clamp(num / max(denom, 0.0001), 0.0, 1.0);
+  // Soft radial visibility transition matching Kiomet screenshots
+  float visSmooth = smoothstep(0.0, 0.92, visibility);
+  vec3 color = mix(fogBg, exploredBg, visSmooth);
 
   bool isOwned = bestId > (0.5 / 255.0);
   if (isOwned) {
     vec3 tc = teamBaseColor(bestId);
+    bool isSelf = bestId < (1.5 / 255.0);
+    bool isAlly = bestId < (127.5 / 255.0);
 
-    // 1. Interior territory tint (rich translucent fill matching original Kiomet)
-    vec3 interior = mix(baseBg, tc * 0.72 + vec3(0.05), 0.28);
+    // Unified smooth matte interior tint (no cluttered internal grid lines)
+    vec3 interior = mix(exploredBg, tc * (isSelf ? 0.78 : isAlly ? 0.68 : 0.60) + vec3(0.02), isSelf ? 0.30 : 0.24);
 
-    // 2. Soft inward neon glow fading smoothly from exact outer border inward
-    float glowWidth = max(0.32, uDerivative * 4.5);
-    float innerGlow = pow(clamp(1.0 - minBorderDist / glowWidth, 0.0, 1.0), 2.15);
+    // Wide smooth inward neon glow matching landgrab / Curiosity / 778 screenshots
+    float glowWidth = max(0.56, uDerivative * 7.2);
+    float innerGlow = pow(clamp(1.0 - minBorderDist / glowWidth, 0.0, 1.0), 1.85);
 
-    // 3. Crisp bright rim stroke right on the Voronoi polygon border
-    float rimWidth = clamp(uDerivative * 1.45, 0.022, 0.09);
-    float rimAA = max(uDerivative * 0.75, 0.008);
+    // Crisp luminous outer Voronoi rim right along the polygon bisector
+    float rimWidth = clamp(uDerivative * 1.15, 0.022, 0.085);
+    float rimAA = max(uDerivative * 0.70, 0.008);
     float rim = 1.0 - smoothstep(rimWidth - rimAA, rimWidth + rimAA, minBorderDist);
 
-    // Subtle interior cell seam lines so tile layout stays readable
-    float cellSeam = (1.0 - smoothstep(0.0, max(uDerivative * 0.9, 0.015), minAnyDist)) * 0.05 * falloff;
+    vec3 rimColor = mix(tc, vec3(0.95, 0.99, 1.0), isSelf ? 0.34 : 0.22);
+    vec3 ownedColor = interior + tc * (innerGlow * (isSelf ? 0.42 : 0.34));
+    ownedColor = mix(ownedColor, rimColor, rim * 0.96);
 
-    vec3 rimColor = mix(tc, vec3(1.0), 0.26);
-    color = interior + tc * (innerGlow * 0.34) + vec3(cellSeam);
-    color = mix(color, rimColor, rim * 0.94);
+    // Keep owned borders faintly visible near fog edge like Curiosity in screenshot
+    color = mix(color, ownedColor, mix(0.28, 1.0, visSmooth));
   } else {
-    // Dark neutral cutout pockets with subtle crisp Voronoi seam
-    float neutralSeam = (1.0 - smoothstep(0.0, max(uDerivative * 0.9, 0.016), minAnyDist)) * 0.045 * falloff;
-    float darkPocket = 1.0 - smoothstep(0.0, 0.06, minBorderDist);
-    color = baseBg * (0.9 - 0.14 * darkPocket) + vec3(neutralSeam);
+    // Crisp dark neutral cutout pocket with zero color bleed from adjacent owned nations
+    float darkPocket = 1.0 - smoothstep(0.0, 0.08, minBorderDist);
+    color = color * (1.0 - 0.18 * darkPocket);
   }
-
-  // Smooth fog-of-war transition (keeps unexplored regions darker midnight like Kiomet)
-  color = mix(baseBg * 0.72, color, clamp(visibility, 0.0, 1.0));
 
   gl_FragColor = vec4(color, 1.0);
 }

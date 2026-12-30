@@ -682,7 +682,7 @@ export function towerDistance(idA: number, idB: number): number {
 
 export function progressRequired(idA: number, idB: number): number {
   const dist = towerDistance(idA, idB);
-  return Math.max(1, Math.min(255, Math.round((dist * 180) / MAX_ROAD_LENGTH / 2)));
+  return Math.max(1, Math.min(255, Math.round((dist * 32) / MAX_ROAD_LENGTH)));
 }
 
 export type MapRegion = 'NW' | 'NE' | 'SW' | 'SE' | 'CENTER';
