@@ -217,7 +217,7 @@ export const Dialogs: React.FC<{
               </div>
               <div className="help-section">
                 <h3>단축키</h3>
-                <p>빈 화면 드래그: 지도 이동 | 휠 / +, -: 확대·축소 | K: 수도로 이동 | R: 보급선 표시 | ESC: 창 닫기</p>
+                <p>WASD / 방향키 · 빈 화면 드래그: 시점 이동 | 휠 / Q, E / +, -: 축소·확대 | K / H: 수도로 이동 | R: 보급선 표시 | ESC: 창 닫기</p>
               </div>
             </div>
           )}

@@ -174,6 +174,8 @@ export const App: React.FC = () => {
   const showAllSuppliesRef = useRef(false);
   const dragCursorWorldRef = useRef<[number, number] | null>(null);
   const centeredOnSpawnRef = useRef(false);
+  const keysDownRef = useRef<Set<string>>(new Set());
+  const [, setCamOverlayTick] = useState(0);
 
   const [authLoaded, setAuthLoaded] = useState(false);
   const [account, setAccount] = useState<PublicAccount | null>(null);
@@ -496,21 +498,19 @@ export const App: React.FC = () => {
     };
   }, [account, applySnapshot, handleSocialDiff, pushNotice, refreshMe]);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts & WASD / Arrow camera panning (uses e.code so Korean IME works seamlessly)
   useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null) =>
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLElement && target.isContentEditable);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.key === 'r' || e.key === 'R') {
-        if (e.shiftKey) {
-          send({ type: 'clear_all_supplies' });
-        } else {
-          showAllSuppliesRef.current = true;
-        }
-      } else if (e.key === 'k' || e.key === 'K') {
-        if (snapshotRef.current?.kingTowerId !== null && snapshotRef.current?.kingTowerId !== undefined) {
-          panToTower(snapshotRef.current.kingTowerId);
-        }
-      } else if (e.key === 'Escape') {
+      if (isTypingTarget(e.target)) return;
+
+      if (e.key === 'Escape') {
+        keysDownRef.current.clear();
         setMoveKingMode(false);
         setSupplyMode(false);
         setSelectedTowerId(null);
@@ -518,18 +518,67 @@ export const App: React.FC = () => {
         setDialog(null);
         setSocialModal(null);
         setWorldTab(null);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const code = e.code;
+      const key = e.key.toLowerCase();
+
+      if (
+        code === 'KeyW' ||
+        code === 'KeyA' ||
+        code === 'KeyS' ||
+        code === 'KeyD' ||
+        code === 'ArrowUp' ||
+        code === 'ArrowDown' ||
+        code === 'ArrowLeft' ||
+        code === 'ArrowRight' ||
+        code === 'KeyQ' ||
+        code === 'KeyE' ||
+        code === 'Equal' ||
+        code === 'Minus' ||
+        code === 'NumpadAdd' ||
+        code === 'NumpadSubtract'
+      ) {
+        if (code.startsWith('Arrow')) e.preventDefault();
+        keysDownRef.current.add(code);
+        return;
+      }
+
+      if (code === 'KeyR' || key === 'r') {
+        if (e.shiftKey) {
+          send({ type: 'clear_all_supplies' });
+        } else {
+          showAllSuppliesRef.current = true;
+        }
+      } else if (code === 'KeyK' || code === 'KeyH' || key === 'k' || key === 'h') {
+        if (snapshotRef.current?.kingTowerId !== null && snapshotRef.current?.kingTowerId !== undefined) {
+          panToTower(snapshotRef.current.kingTowerId);
+        }
       }
     };
+
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'r' || e.key === 'R') {
+      keysDownRef.current.delete(e.code);
+      if (e.code === 'KeyR' || e.key.toLowerCase() === 'r') {
         showAllSuppliesRef.current = false;
       }
     };
+
+    const onBlur = () => {
+      keysDownRef.current.clear();
+      showAllSuppliesRef.current = false;
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
   }, [panToTower, send]);
 
@@ -545,8 +594,12 @@ export const App: React.FC = () => {
     }
     const renderer = rendererRef.current;
     let rafId = 0;
+    let lastFrameTime = 0;
 
     const frame = (now: number) => {
+      const dt = lastFrameTime > 0 ? Math.min(0.05, Math.max(0, (now - lastFrameTime) * 0.001)) : 0;
+      lastFrameTime = now;
+
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
@@ -562,6 +615,41 @@ export const App: React.FC = () => {
 
       const snap = snapshotRef.current;
       if (snap) {
+        if (snap.alive && dt > 0 && keysDownRef.current.size > 0) {
+          const keys = keysDownRef.current;
+          let panX = 0;
+          let panY = 0;
+          if (keys.has('KeyA') || keys.has('ArrowLeft')) panX -= 1;
+          if (keys.has('KeyD') || keys.has('ArrowRight')) panX += 1;
+          if (keys.has('KeyW') || keys.has('ArrowUp')) panY -= 1;
+          if (keys.has('KeyS') || keys.has('ArrowDown')) panY += 1;
+
+          let movedCam = false;
+          if (panX !== 0 || panY !== 0) {
+            const len = Math.hypot(panX, panY);
+            const nx = panX / len;
+            const ny = panY / len;
+            const maxWorld = GRID_SIZE * TOWER_CONVERSION;
+            const worldSpan = Math.max(w, h) / Math.max(camRef.current.zoom, 1);
+            const step = worldSpan * 0.85 * dt;
+            camRef.current.x = Math.max(0, Math.min(maxWorld, camRef.current.x + nx * step));
+            camRef.current.y = Math.max(0, Math.min(maxWorld, camRef.current.y + ny * step));
+            movedCam = true;
+          }
+
+          let zoomDir = 0;
+          if (keys.has('KeyQ') || keys.has('Minus') || keys.has('NumpadSubtract')) zoomDir -= 1;
+          if (keys.has('KeyE') || keys.has('Equal') || keys.has('NumpadAdd')) zoomDir += 1;
+          if (zoomDir !== 0) {
+            camRef.current.zoom = Math.max(2.6, Math.min(52, camRef.current.zoom * Math.exp(zoomDir * 1.8 * dt)));
+            movedCam = true;
+          }
+
+          if (movedCam && selectedTowerIdRef.current !== null) {
+            setCamOverlayTick((v) => (v + 1) & 0xffff);
+          }
+        }
+
         if (!snap.alive && !dragStateRef.current.active) {
           const t = now * 0.00008;
           camRef.current.x = WORLD_CENTER + Math.cos(t) * 28;
@@ -707,6 +795,9 @@ export const App: React.FC = () => {
       const maxWorld = GRID_SIZE * TOWER_CONVERSION;
       camRef.current.x = Math.max(0, Math.min(maxWorld, camRef.current.x - dx / camRef.current.zoom));
       camRef.current.y = Math.max(0, Math.min(maxWorld, camRef.current.y - dy / camRef.current.zoom));
+      if (selectedTowerIdRef.current !== null) {
+        setCamOverlayTick((v) => (v + 1) & 0xffff);
+      }
     } else if (ds.mode === 'unit') {
       dragCursorWorldRef.current = [wx, wy];
       const hoverId = hoveredTowerRef.current;
@@ -779,6 +870,9 @@ export const App: React.FC = () => {
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const factor = e.deltaY < 0 ? 1.15 : 0.87;
     camRef.current.zoom = Math.max(2.6, Math.min(52, camRef.current.zoom * factor));
+    if (selectedTowerIdRef.current !== null) {
+      setCamOverlayTick((v) => (v + 1) & 0xffff);
+    }
   };
 
   const handlePlay = (e: React.FormEvent) => {

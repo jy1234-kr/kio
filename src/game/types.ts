@@ -681,8 +681,9 @@ export function towerDistance(idA: number, idB: number): number {
 }
 
 export function progressRequired(idA: number, idB: number): number {
-  const dist = towerDistance(idA, idB);
-  return Math.max(1, Math.min(255, Math.round((dist * 32) / MAX_ROAD_LENGTH)));
+  const dist = Math.floor(towerDistance(idA, idB));
+  // Matches kiomet2 common/src/force.rs: (distance * 180 / World::MAX_ROAD_LENGTH / 2).min(u8::MAX)
+  return Math.max(1, Math.min(255, Math.floor((dist * 180) / MAX_ROAD_LENGTH / 2)));
 }
 
 export type MapRegion = 'NW' | 'NE' | 'SW' | 'SE' | 'CENTER';
