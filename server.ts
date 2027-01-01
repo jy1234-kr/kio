@@ -131,9 +131,24 @@ async function start() {
     console.log('====================================================');
   }
 
-  // Quota safety middleware
+  // Quota & same-origin verification middleware
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     if (req.path === '/health') return next();
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const origin = req.get('origin');
+      const host = req.get('x-forwarded-host') || req.get('host');
+      if (origin && host) {
+        try {
+          if (new URL(origin).host !== host) {
+            res.status(403).json({ error: '잘못된 요청 출처입니다.' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: '잘못된 요청 출처입니다.' });
+          return;
+        }
+      }
+    }
     if (!social.checkQuota('request')) {
       res.status(429).json({ error: '일일 무료 운영 한도에 도달했습니다. UTC 00:00에 자동 초기화됩니다.' });
       return;
@@ -277,6 +292,21 @@ async function start() {
       broadcastSocial();
     }
     res.json({ ok });
+  });
+
+  app.post('/api/admin/accounts/:id/reset-pin', async (req: Request, res: Response) => {
+    const adminId = await requireAdmin(req, res);
+    if (adminId === null) return;
+    const targetId = Number(req.params.id);
+    const customPin = typeof req.body?.customPin === 'string' ? req.body.customPin : undefined;
+    const result = await social.resetAccountPin(targetId, customPin);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    markDirty(true);
+    broadcastSocial();
+    res.json({ ok: true, alias: result.alias, tempPin: result.tempPin });
   });
 
   app.post('/api/admin/settings', async (req: Request, res: Response) => {

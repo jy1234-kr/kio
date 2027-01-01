@@ -21,6 +21,7 @@ export interface PublicAccount {
   lastSeenAt: number;
   createdAt: number;
   allianceId: number | null;
+  hasPin?: boolean;
 }
 
 export interface InviteRecord {

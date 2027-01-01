@@ -143,6 +143,73 @@ export function generateRandomToken(byteLength = 24): string {
     .join('');
 }
 
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function hashPin(rawPin: string): Promise<string> {
+  const saltBytes = new Uint8Array(16);
+  crypto.getRandomValues(saltBytes);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(rawPin.trim()),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes, iterations: 100_000, hash: 'SHA-256' },
+    key,
+    256
+  );
+  return `pbkdf2:${bytesToHex(saltBytes)}:${bytesToHex(new Uint8Array(derived))}`;
+}
+
+export async function verifyPin(rawPin: string, storedHash: string): Promise<{ ok: boolean; needsUpgrade: boolean }> {
+  const clean = rawPin.trim();
+  if (storedHash.startsWith('pbkdf2:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 3) return { ok: false, needsUpgrade: false };
+    const saltBytes = hexToBytes(parts[1]);
+    const expectedHex = parts[2];
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(clean),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derived = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: saltBytes.buffer as ArrayBuffer, iterations: 100_000, hash: 'SHA-256' },
+      key,
+      256
+    );
+    return { ok: timingSafeEqualHex(bytesToHex(new Uint8Array(derived)), expectedHex), needsUpgrade: false };
+  }
+  // Legacy unsalted SHA-256 compatibility (auto-upgraded on next successful login)
+  const legacyHash = await sha256Hex(clean);
+  return { ok: timingSafeEqualHex(legacyHash, storedHash), needsUpgrade: true };
+}
+
 // Short human-friendly invite code (6 uppercase alphanumeric chars, no 0/O/1/I ambiguity)
 const SHORT_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export function generateShortInviteCode(length = 6): string {
@@ -422,7 +489,7 @@ export class SocialStore {
 
     const sessionToken = generateRandomToken(24);
     const sessionHash = await sha256Hex(sessionToken);
-    const pinHash = pin && pin.trim().length >= 4 ? await sha256Hex(pin.trim()) : null;
+    const pinHash = pin && pin.trim().length >= 4 ? await hashPin(pin.trim()) : null;
 
     const id = this.nextId++;
     const account: InternalAccount = {
@@ -466,16 +533,35 @@ export class SocialStore {
     const target = [...this.accounts.values()].find((a) => a.alias.toLowerCase() === cleanAlias);
     if (!target) return { error: '해당 닉네임의 계정을 찾을 수 없습니다.' };
     if (target.status === 'banned') return { error: '접속이 차단된 계정입니다.' };
-    if (!target.pinHash) return { error: '비밀번호(PIN)가 설정되지 않은 계정입니다. 관리자에게 문의하세요.' };
+    if (!target.pinHash) return { error: '비밀번호(PIN)가 설정되지 않은 계정입니다. 관리자에게 임시 비밀번호 발급을 요청하세요.' };
 
-    const hash = await sha256Hex(pin.trim());
-    if (hash !== target.pinHash) return { error: '비밀번호(PIN)가 일치하지 않습니다.' };
+    const check = await verifyPin(pin, target.pinHash);
+    if (!check.ok) return { error: '비밀번호(PIN)가 일치하지 않습니다.' };
+    if (check.needsUpgrade) {
+      target.pinHash = await hashPin(pin);
+    }
 
     const sessionToken = generateRandomToken(24);
     const sessionHash = await sha256Hex(sessionToken);
     target.sessionHashes = [...target.sessionHashes.slice(-4), sessionHash];
     target.lastSeenAt = Date.now();
     return { account: target, sessionToken };
+  }
+
+  public async resetAccountPin(
+    accountId: number,
+    customPin?: string
+  ): Promise<{ tempPin: string; alias: string } | { error: string }> {
+    const target = this.accounts.get(accountId);
+    if (!target) return { error: '대상을 찾을 수 없습니다.' };
+    if (target.role === 'admin') return { error: '관리자 계정의 비밀번호는 여기서 재설정할 수 없습니다.' };
+    const nextPin = customPin && customPin.trim().length > 0 ? customPin.trim() : generateShortInviteCode(6);
+    if (nextPin.length < 4 || nextPin.length > 32) {
+      return { error: '임시 비밀번호는 4자 이상 32자 이하이어야 합니다.' };
+    }
+    target.pinHash = await hashPin(nextPin);
+    target.sessionHashes = [];
+    return { tempPin: nextPin, alias: target.alias };
   }
 
   public async getAccountBySession(rawSession: string | null | undefined): Promise<InternalAccount | null> {
@@ -820,6 +906,7 @@ export class SocialStore {
       lastSeenAt: acc.lastSeenAt,
       createdAt: acc.createdAt,
       allianceId: this.getAllianceOf(acc.id)?.id ?? null,
+      hasPin: Boolean(acc.pinHash),
     };
   }
 

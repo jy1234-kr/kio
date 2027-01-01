@@ -169,6 +169,20 @@ export class KiometDurableObject {
       return json({ error: '일일 무료 운영 한도에 도달했습니다. UTC 00:00에 자동 초기화됩니다.' }, 429);
     }
 
+    if (url.pathname.startsWith('/api/') && request.method !== 'GET' && request.method !== 'HEAD') {
+      const origin = request.headers.get('origin');
+      const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
+      if (origin && host) {
+        try {
+          if (new URL(origin).host !== host) {
+            return json({ error: '잘못된 요청 출처입니다.' }, 403);
+          }
+        } catch {
+          return json({ error: '잘못된 요청 출처입니다.' }, 403);
+        }
+      }
+    }
+
     if (url.pathname === '/api/auth/me') {
       return json({
         authenticated: Boolean(currentAcc),
@@ -234,6 +248,42 @@ export class KiometDurableObject {
       this.persist(true);
       this.broadcastSocial();
       return json({ rawToken, invite: { id: record.id, label: record.label, tokenPreview: record.tokenPreview, expiresAt: record.expiresAt, maxUses: record.maxUses, uses: record.uses, revoked: record.revoked } });
+    }
+
+    if (url.pathname.startsWith('/api/admin/invites/') && request.method === 'DELETE') {
+      if (!currentAcc || currentAcc.role !== 'admin') return json({ error: '관리자 권한이 필요합니다.' }, 403);
+      const inviteId = Number(url.pathname.split('/')[4]);
+      const ok = this.social.revokeInvite(inviteId);
+      if (ok) {
+        this.persist(true);
+        this.broadcastSocial();
+      }
+      return json({ ok });
+    }
+
+    if (url.pathname === '/api/admin/settings' && request.method === 'POST') {
+      if (!currentAcc || currentAcc.role !== 'admin') return json({ error: '관리자 권한이 필요합니다.' }, 403);
+      const body = (await request.json()) as { requireApproval?: boolean };
+      if (typeof body.requireApproval === 'boolean') {
+        this.social.requireApproval = body.requireApproval;
+      }
+      this.persist(true);
+      this.broadcastSocial();
+      return json({ ok: true, requireApproval: this.social.requireApproval });
+    }
+
+    if (url.pathname.startsWith('/api/admin/accounts/') && url.pathname.endsWith('/reset-pin') && request.method === 'POST') {
+      if (!currentAcc || currentAcc.role !== 'admin') return json({ error: '관리자 권한이 필요합니다.' }, 403);
+      const targetId = Number(url.pathname.split('/')[4]);
+      const body = (await request.json().catch(() => ({}))) as { customPin?: string };
+      const res = await this.social.resetAccountPin(
+        targetId,
+        typeof body.customPin === 'string' ? body.customPin : undefined
+      );
+      if ('error' in res) return json({ error: res.error }, 400);
+      this.persist(true);
+      this.broadcastSocial();
+      return json({ ok: true, alias: res.alias, tempPin: res.tempPin });
     }
 
     if (url.pathname.startsWith('/api/admin/accounts/') && request.method === 'POST') {

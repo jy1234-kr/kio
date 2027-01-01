@@ -46,6 +46,7 @@ export const SocialModals: React.FC<{
   const [inviteMaxUses, setInviteMaxUses] = useState(30);
   const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null);
   const [createdInviteCode, setCreatedInviteCode] = useState<string | null>(null);
+  const [issuedTempPin, setIssuedTempPin] = useState<{ alias: string; pin: string } | null>(null);
   const [adminMsg, setAdminMsg] = useState('');
 
   useEffect(() => {
@@ -110,6 +111,22 @@ export const SocialModals: React.FC<{
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ requireApproval: next }),
     });
+  };
+
+  const resetUserPin = async (accountId: number) => {
+    setAdminMsg('');
+    const res = await fetch(`/api/admin/accounts/${accountId}/reset-pin`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json()) as { ok?: boolean; alias?: string; tempPin?: string; error?: string };
+    if (!res.ok || !data.tempPin) {
+      setAdminMsg(data.error || '임시 비밀번호 발급 실패');
+      return;
+    }
+    setIssuedTempPin({ alias: data.alias ?? `#${accountId}`, pin: data.tempPin });
+    onNotify?.('info', '임시 비밀번호 발급 완료', `${data.alias}: ${data.tempPin}`);
   };
 
   const headerIcon =
@@ -1077,6 +1094,33 @@ export const SocialModals: React.FC<{
                   <span>계정 승인 및 관리</span>
                   <span className="badge tabular">{social.accounts.length}명</span>
                 </div>
+                <div className="muted-sm" style={{ marginBottom: 8 }}>
+                  사용자 비밀번호는 단방향 암호화 저장되어 원문을 볼 수 없습니다. 분실한 사용자에게는 임시 비밀번호를 발급해 재설정해 주세요.
+                </div>
+
+                {issuedTempPin && (
+                  <div className="invite-code-box" style={{ marginBottom: 10 }}>
+                    <div className="invite-code-row">
+                      <span>
+                        <strong>{issuedTempPin.alias}</strong> 임시 비밀번호:{' '}
+                        <span className="invite-code-value">{issuedTempPin.pin}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(issuedTempPin.pin);
+                          onNotify?.('info', '임시 비밀번호를 복사했습니다.', issuedTempPin.pin);
+                        }}
+                      >
+                        <UiIcon name="copy" size={12} />
+                        복사
+                      </button>
+                    </div>
+                    <div className="muted-sm">창을 닫으면 다시 조회할 수 없으니 사용자에게 바로 전달해 주세요.</div>
+                  </div>
+                )}
+
                 <div className="list-table">
                   {social.accounts.map((acc) => {
                     const statusKr =
@@ -1100,10 +1144,14 @@ export const SocialModals: React.FC<{
                           <strong>{acc.alias}</strong>
                           <span className="muted-sm">{acc.nationName}</span>
                           <span className={statusClass}>{statusKr}</span>
+                          <span className="badge">{acc.hasPin ? '비번 설정됨' : '비번 없음'}</span>
                           {acc.role === 'admin' && <span className="badge badge-blue">관리자</span>}
                         </span>
                         {acc.role !== 'admin' && (
                           <div className="action-row">
+                            <button type="button" className="btn btn-sm" onClick={() => void resetUserPin(acc.id)}>
+                              임시 비번 발급
+                            </button>
                             {acc.status !== 'approved' && (
                               <button type="button" className="btn btn-primary btn-sm" onClick={() => void setAccountStatus(acc.id, 'approved')}>
                                 승인
